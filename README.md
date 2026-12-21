@@ -104,9 +104,12 @@ To regenerate the table with a newer version, run
 version and corresponding test count. The picker itself never downloads
 anything. The Linux Actions artwork job fetches sparse checkouts at
 pinned revisions, validates the catalog and generates the image with
-CairoSVG/Pillow. A local build may use the generated files in `assets/`
-(`emoji-atlas.png`, `emoji-atlas.map`, `emoji-atlas.catalog.tsv`); without
-them the default renderer falls back to monochrome. To regenerate offline
+CairoSVG/Pillow. It also generates a multi-resolution Windows icon from
+the Fluent Flat Smirking face (U+1F60F), embedded as a PE icon resource.
+A local build may use the generated files in `assets/` (`emoji-atlas.png`,
+`emoji-atlas.map`, `emoji-atlas.catalog.tsv`, `remoji.ico`); without the
+atlas or icon, the application uses the corresponding system fallback.
+The resource compiler dependency is build-only; no runtime library is added. To regenerate offline
 from local upstream checkouts:
 
 ```bash
@@ -130,49 +133,35 @@ Each tile is 32 × 32 pixels (30 × 30 artwork plus a transparent border);
 3,782 entries fit in one 2048 × 1920 atlas, exactly 15 MiB of raw
 premultiplied pixel data. The compressed PNG size is printed by Actions
 and reported by the application. Windows WIC decodes the atlas only when
-the first visible emoji page needs it; Direct2D retains one bitmap, and
-the temporary decode buffer is discarded. Every subsequent page draws
-indexed rectangles in the same texture. No fill timer, LRU, on-demand
-color rasterization or persistent cache. The texture is retained across
-DPI changes and, by default, hidden intervals, unless the device is lost
-or graphics are explicitly released. A very high-DPI screen may show
-slight softness.
+the first visible emoji page needs it. Direct2D copies directly from the
+premultiplied BGRA WIC converter with `CreateBitmapFromWicBitmap`.
+The decoder, frame, converter and stream are then released. This removes
+the app-owned full-size temporary pixel buffer; WIC/Direct2D may still
+allocate internal staging memory. Each subsequent page draws indexed
+rectangles in the same texture. No fill timer, LRU, on-demand color
+rasterization or persistent cache. The texture and target are retained
+across DPI changes and hidden intervals, unless the device is lost or
+the renderer changes. A very high-DPI screen may show slight softness.
 
-The menu **Renderizado de emojis** offers Fluent Flat, monochrome,
-direct system color, and manual graphics release for comparison. These
-are session-only settings.
+The menu **Renderizado de emojis** offers Fluent Flat, monochrome and
+direct system color. The two experimental release-on-hide policies were
+removed after the 0.1.4 comparison; stale memory-policy records are ignored
+and dropped when settings are next saved. No idle worker or working-set
+trim is used.
 
-The **Consumo de memoria** submenu has three mutually exclusive policies,
-saved in the existing settings file:
-
-- **Mantener atlas (apertura rápida)** (default): keep the bitmap and
-  Direct2D target between opens.
-- **Liberar solo el atlas al ocultar (menor RAM)**: drop the 15 MiB
-  source bitmap on hide, retain the Direct2D target and UI resources.
-  The PNG stays embedded and is decoded once on the next emoji page.
-- **Liberar todos los gráficos al ocultar (prueba)**: also release the
-  render target and brush, increasing cold-open cost. Diagnostic option.
-
-The selected policy applies immediately if the picker is hidden, otherwise
-on the next hide. Resource release is event-driven; there is no idle
-timer, forced working-set trim, nor request to clear Windows font/driver
-caches. Actual process memory reclaimed depends on the driver and OS.
-If a user runs an older release, the original settings record is preserved
-and the additional memory-policy record is safely ignored.
-
-For a fresh process, exit REmoji first. These switches override the
-saved policy for this session without rewriting it:
+For controlled A/B comparisons, exit REmoji first; the previous explicit
+15 MiB buffer route remains available as a session-only command-line flag:
 
 ```powershell
-.\remoji.exe --keep-atlas --show
-.\remoji.exe --release-atlas-on-hide --show
-.\remoji.exe --release-on-hide --show
+.\remoji.exe --show
+.\remoji.exe --buffered-atlas --show
 .\remoji.exe --mono --show
 .\remoji.exe --direct-color --show
 ```
 
 The mode flags must be supplied at first launch; a second invocation
-only shows the existing process.
+only shows the existing process. If the direct WIC method fails, REmoji
+automatically tries the buffered implementation and records the HRESULT.
 
 ## Performance / testing
 
@@ -189,12 +178,13 @@ and visible-page cache hits/misses. Version 0.1.3 measures the complete first pa
 PNG bytes, artwork coverage by collection, texture bytes, WIC decode time,
 Direct2D bitmap creation and fallback draws. First-paint latency includes
 atlas loading when needed; paint command generation excludes it. Version
-0.1.4 reports the active/saved memory policy, live graphics, latest
-post-hide memory per policy, snapshots immediately before/after actual
-release, release elapsed time, and full-page latency grouped by resources
-held at the start of opening. Compare separate fresh processes with
-Fluent Flat left selected; copy one report from the tray after hiding
-to compare resident memory without mixing renderer caches.
+0.1.5 reports the requested/actual loader, direct fallback count, peak
+app-owned staging bytes, WIC initialization, combined direct decode/copy
+latency (or separate buffered decode/upload latency), and memory at each
+stage including after source cleanup. These measurements do not measure
+internal allocations individually. Compare fresh processes without changing
+the renderer or mixing loader modes; open and hide several times, then
+copy the report via the tray while hidden.
 The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling

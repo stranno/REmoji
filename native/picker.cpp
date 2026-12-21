@@ -20,8 +20,9 @@
 #include <iomanip>
 #include <string>
 #include <vector>
+#include <new>
 
-struct Settings { uint32_t tray, autostart, modifiers, key, paste, memory_policy; };
+struct Settings { uint32_t tray, autostart, modifiers, key, paste; };
 extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
@@ -55,7 +56,8 @@ constexpr wchar_t RUN_NAME[]=L"REmoji";
 constexpr wchar_t RUN_PATH[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 HWND window=nullptr, edit=nullptr, target=nullptr;
 HINSTANCE instance=nullptr;
-HICON app_icon=nullptr;
+HICON app_icon=nullptr, tray_icon=nullptr;
+bool owns_app_icon=false, owns_tray_icon=false;
 UINT taskbar_created=0;
 Settings settings{};
 bool shown=false, menu_active=false, capture=false, tray_added=false, changing=false;
@@ -74,9 +76,12 @@ UINT64 page_cache_hits=0, page_cache_misses=0;
 enum class EmojiMode { Atlas, Monochrome, Direct };
 EmojiMode emoji_mode=EmojiMode::Atlas;
 bool atlas_failed=false, wic_com_initialized=false;
-enum class MemoryPolicy : uint32_t { Retain=0, ReleaseAtlas=1, ReleaseGraphics=2 };
-MemoryPolicy memory_policy=MemoryPolicy::Retain;
-UINT64 memory_policy_changes=0, atlas_policy_releases=0, graphics_policy_releases=0;
+enum class AtlasLoader { WicDirect, Buffered };
+AtlasLoader atlas_loader=AtlasLoader::WicDirect;
+const wchar_t* last_atlas_loader=L"none";
+UINT64 direct_loads=0, buffered_loads=0, direct_fallbacks=0;
+UINT64 peak_app_staging_bytes=0;
+HRESULT last_direct_error=S_OK;
 enum class OpeningState : UINT { RetainedAtlas, TargetOnly, ColdTarget, OtherRenderer };
 OpeningState opening_state=OpeningState::ColdTarget;
 UINT64 view_ready_tick=0, open_ready_tick=0;
@@ -165,18 +170,16 @@ struct Samples {
 Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_after_long_idle;
 double last_idle_ms=0;
 Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
-Samples atlas_decode_time,atlas_upload_time,atlas_creation_time,page_ready,open_ready;
+Samples atlas_setup_time,atlas_direct_time,atlas_decode_time,atlas_upload_time,atlas_creation_time,page_ready,open_ready;
 std::array<Samples,5> paint_by_tab;
 std::array<Samples,4> opens_by_resource_state;
-Samples memory_release_time;
 struct MemorySnapshot {
     bool valid=false;
     double working=0, private_commit=0;
 };
 MemorySnapshot memory_startup, memory_before_open, memory_after_hide;
-MemorySnapshot memory_before_policy_release, memory_after_policy_release;
-std::array<MemorySnapshot,3> memory_after_hide_by_policy;
-MemoryPolicy last_release_policy=MemoryPolicy::Retain;
+MemorySnapshot memory_atlas_before, memory_atlas_prepared, memory_atlas_staging;
+MemorySnapshot memory_atlas_bitmap, memory_atlas_after;
 MemorySnapshot sample_memory(){
     PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
     if(!GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))return {};
@@ -225,28 +228,6 @@ void release_atlas(){
     release(emoji_atlas);atlas_width=atlas_height=0;
 }
 void discard_target(){release_atlas();release(brush);release(rt);}
-const wchar_t* memory_policy_name(MemoryPolicy policy){
-    switch(policy){
-    case MemoryPolicy::ReleaseAtlas:return L"Release atlas only";
-    case MemoryPolicy::ReleaseGraphics:return L"Release atlas and render target";
-    default:return L"Retain graphics (fast reopen)";
-    }
-}
-void apply_hidden_memory_policy(){
-    // All drawing is completed on this UI thread. Never evict resources while
-    // visible, and do not purge the process working set or Windows font caches.
-    if(shown)return;
-    const bool release_bitmap=memory_policy==MemoryPolicy::ReleaseAtlas&&emoji_atlas;
-    const bool release_target=memory_policy==MemoryPolicy::ReleaseGraphics&&(rt||emoji_atlas);
-    if(!release_bitmap&&!release_target)return;
-    memory_before_policy_release=sample_memory();
-    const UINT64 start=tick();
-    last_release_policy=memory_policy;
-    if(release_target){discard_target();++graphics_policy_releases;}
-    else{release_atlas();++atlas_policy_releases;}
-    memory_release_time.add(ms(tick()-start));
-    memory_after_policy_release=sample_memory();
-}
 bool use_atlas(){return emoji_mode==EmojiMode::Atlas&&!atlas_failed;}
 const wchar_t* mode_name(){
     if(emoji_mode==EmojiMode::Direct)return L"Direct color";
@@ -260,6 +241,32 @@ UINT atlas_source(UINT id){
     uint32_t count=0;const uint8_t* sources=remoji_atlas_sources(&count);
     return id<count?sources[id]:0;
 }
+// The previous implementation is available only as a startup A/B benchmark
+// and as a compatibility fallback if Direct2D cannot copy the WIC source.
+HRESULT create_buffered_atlas(IWICFormatConverter*& converter, IWICBitmapFrameDecode*& frame,
+                              IWICBitmapDecoder*& decoder, IWICStream*& stream, UINT width,
+                              UINT height, const D2D1_BITMAP_PROPERTIES& props){
+    std::vector<BYTE> pixels;
+    const UINT64 decode_start=tick();
+    try {pixels.resize(size_t(width)*height*4);}
+    catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+    peak_app_staging_bytes=std::max(peak_app_staging_bytes,UINT64(pixels.size()));
+    HRESULT hr=converter->CopyPixels(nullptr,width*4,UINT(pixels.size()),pixels.data());
+    atlas_decode_time.add(ms(tick()-decode_start));
+    memory_atlas_staging=sample_memory();
+    // Match the old buffered route: free the WIC source before uploading
+    // the already decoded pixels. The caller safely releases nulls again.
+    release(converter);release(frame);release(decoder);release(stream);
+    if(SUCCEEDED(hr)){
+        const UINT64 upload_start=tick();
+        hr=rt->CreateBitmap(D2D1::SizeU(width,height),pixels.data(),width*4,&props,&emoji_atlas);
+        atlas_upload_time.add(ms(tick()-upload_start));
+        memory_atlas_bitmap=sample_memory();
+    }
+    // The local vector is destroyed before returning to ensure_atlas.
+    if(SUCCEEDED(hr)){++buffered_loads;last_atlas_loader=L"Buffered";}
+    return hr;
+}
 bool ensure_atlas(){
     if(emoji_atlas)return true;
     if(!rt||!use_atlas())return false;
@@ -268,6 +275,8 @@ bool ensure_atlas(){
     const uint8_t* data=remoji_atlas_data(&length);
     remoji_atlas_sources(&count);
     if(!length||!count){atlas_error(E_FAIL);return false;}
+    memory_atlas_before=sample_memory();
+    memory_atlas_prepared={};memory_atlas_staging={};memory_atlas_bitmap={};memory_atlas_after={};
     if(!wic_factory){
         if(!wic_com_initialized){
             hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
@@ -291,23 +300,32 @@ bool ensure_atlas(){
     if(SUCCEEDED(hr))hr=wic_factory->CreateFormatConverter(&converter);
     if(SUCCEEDED(hr))hr=converter->Initialize(frame,GUID_WICPixelFormat32bppPBGRA,
         WICBitmapDitherTypeNone,nullptr,0.,WICBitmapPaletteTypeCustom);
-    // One temporary CPU allocation for the decoded pixels. WIC objects and pixels
-    // are released as soon as the texture has been created; there is no CPU atlas.
-    std::vector<BYTE> pixels;
+    atlas_setup_time.add(ms(tick()-start));
+    memory_atlas_prepared=sample_memory();
     if(SUCCEEDED(hr)){
-        pixels.resize(size_t(width)*height*4);
-        hr=converter->CopyPixels(nullptr,width*4,UINT(pixels.size()),pixels.data());
-    }
-    release(converter);release(frame);release(decoder);release(stream);
-    const UINT64 decoded=tick();
-    if(SUCCEEDED(hr)){
-        atlas_decode_time.add(ms(decoded-start));
-        auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+        const auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
             D2D1_ALPHA_MODE_PREMULTIPLIED),96.f,96.f);
-        hr=rt->CreateBitmap(D2D1::SizeU(width,height),pixels.data(),width*4,&props,&emoji_atlas);
+        if(atlas_loader==AtlasLoader::WicDirect){
+            // WIC owns the source until this synchronous copy returns. This
+            // avoids our full-size staging vector (not necessarily WIC's or
+            // the driver's own allocations). Decode and copy are one call.
+            const UINT64 direct_start=tick();
+            hr=rt->CreateBitmapFromWicBitmap(converter,&props,&emoji_atlas);
+            atlas_direct_time.add(ms(tick()-direct_start));
+            memory_atlas_bitmap=sample_memory();
+            if(SUCCEEDED(hr)){++direct_loads;last_atlas_loader=L"Direct WIC";}
+            else{
+                last_direct_error=hr;release(emoji_atlas);
+                ++direct_fallbacks;
+                hr=create_buffered_atlas(converter,frame,decoder,stream,width,height,props);
+            }
+        }else hr=create_buffered_atlas(converter,frame,decoder,stream,width,height,props);
     }
+    // Release every source object only after Direct2D has consumed it.
+    release(converter);release(frame);release(decoder);release(stream);
+    memory_atlas_after=sample_memory();
     if(FAILED(hr)){atlas_error(hr);return false;}
-    atlas_upload_time.add(ms(tick()-decoded));atlas_creation_time.add(ms(tick()-start));
+    atlas_creation_time.add(ms(tick()-start));
     atlas_width=width;atlas_height=height;++atlas_loads;atlas_last_error=S_OK;
     return true;
 }
@@ -470,7 +488,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 0.1.4",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 0.1.5",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -547,9 +565,7 @@ void hide_picker(bool restore){
     if(!shown)return;
     shown=false;capture=false;stop_scroll_drag();
     if(view_ready_tick)++abandoned_views;view_ready_tick=open_ready_tick=0;ShowWindow(window,SW_HIDE);
-    apply_hidden_memory_policy();
     memory_after_hide=sample_memory();
-    memory_after_hide_by_policy[UINT(memory_policy)]=memory_after_hide;
     hide_tick=tick();idle_cpu_start=cpu_now();
     if(restore&&target&&IsWindow(target))SetForegroundWindow(target);
 }
@@ -618,7 +634,7 @@ void show_picker(bool from_hotkey=false){
 NOTIFYICONDATAW nid(){
     NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=window;n.uID=1;
     n.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;n.uCallbackMessage=WM_TRAY;
-    n.hIcon=app_icon;wcscpy_s(n.szTip,L"REmoji");return n;
+    n.hIcon=tray_icon;wcscpy_s(n.szTip,L"REmoji");return n;
 }
 void set_tray(bool enable){
     auto n=nid();
@@ -672,11 +688,11 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 0.1.4 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 0.1.5 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
-    out<<L"UI font: "<<ui_family<<L"\r\n";
+    out<<L"UI font: "<<ui_family<<L" | app icon: "<<(owns_app_icon?L"Fluent Flat":L"system fallback")<<L"\r\n";
     out<<L"Emoji renderer: "<<mode_name()<<L" | mode changes: "<<mode_changes<<L"\r\n";
     out<<L"DPI: "<<dpi<<L" | entries: "<<remoji_catalog_count()<<L" | total uptime: "<<ms(tick()-init_tick)/1000<<L" s\r\n";
     PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
@@ -685,29 +701,11 @@ std::wstring stats(){
         out<<L"Working set: "<<pm.WorkingSetSize/mib<<L" MiB | peak: "<<pm.PeakWorkingSetSize/mib
            <<L" MiB | private commit: "<<pm.PrivateUsage/mib<<L" MiB\r\n";
     }
-    out<<L"Memory policy: "<<memory_policy_name(memory_policy)
-       <<L" | changes="<<memory_policy_changes
-       <<L" | saved="<<memory_policy_name(static_cast<MemoryPolicy>(settings.memory_policy))<<L"\r\n";
-    out<<L"Live graphics: target="<<(rt?L"yes":L"no")<<L" | atlas="<<(emoji_atlas?L"yes":L"no")
-       <<L" | policy atlas releases="<<atlas_policy_releases
-       <<L" | policy full releases="<<graphics_policy_releases<<L"\r\n";
+    out<<L"Live graphics: target="<<(rt?L"yes":L"no")<<L" | atlas="<<(emoji_atlas?L"yes":L"no")<<L"\r\n";
     out<<L"Memory report state: "<<(shown?L"visible":L"hidden")<<L"\r\n";
     print_memory(out,L"Memory after startup (hidden)",memory_startup);
     print_memory(out,L"Memory before most recent open (hidden)",memory_before_open);
     print_memory(out,L"Memory immediately after last hide",memory_after_hide);
-    print_memory(out,L"Last hide / retain graphics",memory_after_hide_by_policy[0]);
-    print_memory(out,L"Last hide / release atlas only",memory_after_hide_by_policy[1]);
-    print_memory(out,L"Last hide / release all graphics",memory_after_hide_by_policy[2]);
-    if(memory_before_policy_release.valid&&memory_after_policy_release.valid){
-        out<<L"Last policy release: "<<memory_policy_name(last_release_policy)<<L"\r\n";
-        print_memory(out,L"Memory before policy release",memory_before_policy_release);
-        print_memory(out,L"Memory after policy release",memory_after_policy_release);
-        out<<L"Immediate memory difference (positive = freed): WS "
-           <<memory_before_policy_release.working-memory_after_policy_release.working
-           <<L" MiB | private "<<memory_before_policy_release.private_commit-memory_after_policy_release.private_commit
-           <<L" MiB\r\n";
-    }
-    memory_release_time.report(out,L"Memory policy release (elapsed)");
     double elapsed=ms(tick()-init_tick);
     if(elapsed>0)out<<L"Process CPU (lifetime, one core=100%): "<<double(cpu_now())/10000.0/elapsed*100<<L"%\r\n";
     if(idle_sample_ticks)out<<L"CPU during completed hidden intervals: "<<double(idle_cpu_ticks)/10000.0/ms(idle_sample_ticks)*100<<L"%\r\n";
@@ -743,9 +741,21 @@ std::wstring stats(){
        <<L" | last HRESULT=0x"<<std::hex<<uint32_t(atlas_last_error)<<std::dec<<L"\r\n";
     out<<L"Emoji draws: Fluent="<<fluent_draws<<L" | Twemoji="<<twemoji_draws
        <<L" | monochrome fallback="<<mono_fallback_draws<<L" | superseded views="<<abandoned_views<<L"\r\n";
-    atlas_creation_time.report(out,L"Atlas total load");
-    atlas_decode_time.report(out,L"Atlas WIC decode/convert");
-    atlas_upload_time.report(out,L"Atlas Direct2D bitmap creation");
+    out<<L"Atlas loader: "<<(atlas_loader==AtlasLoader::WicDirect?L"Direct WIC":L"Buffered (comparison)")
+       <<L" | last successful="<<last_atlas_loader<<L" | direct loads="<<direct_loads
+       <<L" | buffered loads="<<buffered_loads<<L" | direct fallbacks="<<direct_fallbacks
+       <<L" | last direct error=0x"<<std::hex<<uint32_t(last_direct_error)<<std::dec<<L"\r\n";
+    out<<L"Peak explicit atlas staging bytes (excludes WIC/driver): "<<peak_app_staging_bytes<<L"\r\n";
+    atlas_creation_time.report(out,L"Atlas total load incl cleanup");
+    atlas_setup_time.report(out,L"Atlas WIC setup");
+    atlas_direct_time.report(out,L"Atlas direct WIC to Direct2D (combined decode/copy)");
+    atlas_decode_time.report(out,L"Atlas buffered decode/convert");
+    atlas_upload_time.report(out,L"Atlas buffered Direct2D bitmap creation");
+    print_memory(out,L"Atlas memory before load",memory_atlas_before);
+    print_memory(out,L"Atlas memory after WIC setup",memory_atlas_prepared);
+    print_memory(out,L"Atlas memory with explicit staging buffer",memory_atlas_staging);
+    print_memory(out,L"Atlas memory after bitmap creation (before cleanup)",memory_atlas_bitmap);
+    print_memory(out,L"Atlas memory after source cleanup",memory_atlas_after);
     search_latency.report(out,L"Search/filter");insert_latency.report(out,L"Selection/copy/dispatch");
     idle_gap.report(out,L"Hidden intervals");
     out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
@@ -753,18 +763,10 @@ std::wstring stats(){
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
 }
-enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_RELEASE_GRAPHICS,MENU_MEMORY_RETAIN,MENU_MEMORY_ATLAS,MENU_MEMORY_FULL};
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT};
 void change_mode(EmojiMode mode){
     ++mode_changes;release_atlas();emoji_mode=mode;atlas_failed=false;
     view_changed();redraw();
-}
-void change_memory_policy(MemoryPolicy policy){
-    if(memory_policy!=policy)++memory_policy_changes;
-    memory_policy=policy;
-    settings.memory_policy=static_cast<uint32_t>(policy);
-    save_settings();
-    // Applies immediately when selecting from the tray, otherwise on next hide.
-    apply_hidden_memory_policy();
 }
 void menu(POINT p){
     HMENU m=CreatePopupMenu();if(!m)return;
@@ -785,18 +787,7 @@ void menu(POINT p){
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,L"Fluent Flat (atlas integrado)");
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,L"Monocromo (comparación)");
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,L"Color directo (compatibilidad)");
-        AppendMenuW(render_menu,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar atlas y superficie gráfica (prueba)");
         AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),L"Renderizado de emojis");
-    }
-    HMENU memory_menu=CreatePopupMenu();
-    if(memory_menu){
-        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_RETAIN,L"Mantener atlas (apertura rápida)");
-        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_ATLAS,L"Liberar solo el atlas al ocultar (menor RAM)");
-        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_FULL,L"Liberar todos los gráficos al ocultar (prueba)");
-        CheckMenuRadioItem(memory_menu,MENU_MEMORY_RETAIN,MENU_MEMORY_FULL,
-            MENU_MEMORY_RETAIN+UINT(memory_policy),MF_BYCOMMAND);
-        AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(memory_menu),L"Consumo de memoria");
     }
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,MENU_QUIT,L"Salir de REmoji");
@@ -830,10 +821,6 @@ void menu(POINT p){
     case MENU_ATLAS:change_mode(EmojiMode::Atlas);break;
     case MENU_MONO:change_mode(EmojiMode::Monochrome);break;
     case MENU_DIRECT:change_mode(EmojiMode::Direct);break;
-    case MENU_RELEASE_GRAPHICS:discard_target();if(shown){view_changed();redraw();}break;
-    case MENU_MEMORY_RETAIN:change_memory_policy(MemoryPolicy::Retain);break;
-    case MENU_MEMORY_ATLAS:change_memory_policy(MemoryPolicy::ReleaseAtlas);break;
-    case MENU_MEMORY_FULL:change_memory_policy(MemoryPolicy::ReleaseGraphics);break;
     case MENU_QUIT:DestroyWindow(window);return;
     default:break;
     }
@@ -940,13 +927,20 @@ extern "C" int remoji_native_run(){
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();
-    memory_policy=static_cast<MemoryPolicy>(settings.memory_policy);
     if(!init_drawing()){MessageBoxW(nullptr,L"Direct2D / DirectWrite initialization failed.",L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
-    app_icon=LoadIconW(nullptr,IDI_APPLICATION);
+    // Resource 101 contains the same Fluent Flat icon at multiple sizes.
+    app_icon=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0));
+    owns_app_icon=app_icon!=nullptr;
+    if(!app_icon)app_icon=LoadIconW(nullptr,IDI_APPLICATION);
+    tray_icon=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0));
+    owns_tray_icon=tray_icon!=nullptr;
+    if(!tray_icon)tray_icon=app_icon;
     edit_brush=CreateSolidBrush(RGB(27,34,37));
     taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.lpfnWndProc=wndproc;wc.hInstance=instance;
-    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=app_icon;wc.hIconSm=app_icon;wc.lpszClassName=CLASS_NAME;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=app_icon;wc.hIconSm=tray_icon;wc.lpszClassName=CLASS_NAME;
     if(!RegisterClassExW(&wc)){CloseHandle(singleton);return 3;}
     window=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,CLASS_NAME,L"REmoji",WS_POPUP|WS_BORDER|WS_CLIPCHILDREN,
         0,0,int(WIDTH),int(HEIGHT),nullptr,nullptr,instance,nullptr);
@@ -970,9 +964,7 @@ extern "C" int remoji_native_run(){
             if(wcscmp(argv[i],L"--show")==0)show_now=true;
             else if(wcscmp(argv[i],L"--mono")==0)emoji_mode=EmojiMode::Monochrome;
             else if(wcscmp(argv[i],L"--direct-color")==0)emoji_mode=EmojiMode::Direct;
-            else if(wcscmp(argv[i],L"--keep-atlas")==0)memory_policy=MemoryPolicy::Retain;
-            else if(wcscmp(argv[i],L"--release-atlas-on-hide")==0)memory_policy=MemoryPolicy::ReleaseAtlas;
-            else if(wcscmp(argv[i],L"--release-on-hide")==0)memory_policy=MemoryPolicy::ReleaseGraphics;
+            else if(wcscmp(argv[i],L"--buffered-atlas")==0)atlas_loader=AtlasLoader::Buffered;
         }
         LocalFree(argv);
     }
@@ -990,6 +982,9 @@ extern "C" int remoji_native_run(){
     if(font_loader&&dw5)dw5->UnregisterFontFileLoader(font_loader);
     release(font_loader);release(dw5);release(dw);release(d2d);
     if(wic_com_initialized)CoUninitialize();
+    UnregisterClassW(CLASS_NAME,instance);
+    if(owns_tray_icon)DestroyIcon(tray_icon);
+    if(owns_app_icon)DestroyIcon(app_icon);
     if(edit_font)DeleteObject(edit_font);if(gdi_font)RemoveFontMemResourceEx(gdi_font);if(edit_brush)DeleteObject(edit_brush);CloseHandle(singleton);
     return result<0?7:0;
 }

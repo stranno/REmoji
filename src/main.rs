@@ -30,11 +30,10 @@ struct Settings {
     modifiers: u32,
     key: u32,
     paste: u32,
-    memory_policy: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tray: 1, autostart: 0, modifiers: 6, key: 0x7a, paste: 1, memory_policy: 0 }
+        Self { tray: 1, autostart: 0, modifiers: 6, key: 0x7a, paste: 1 }
     }
 }
 struct State {
@@ -95,13 +94,8 @@ impl State {
                             (tray.parse::<u32>(),start.parse::<u32>(),mods.parse::<u32>(),key.parse::<u32>(),paste.parse::<u32>()) {
                             if m != 0 && m <= 15 && (1..=254).contains(&k) {
                                 s.settings = Settings {tray: (t != 0) as u32, autostart:(a != 0) as u32,
-                                    modifiers:m,key:k,paste:(p != 0) as u32, memory_policy:s.settings.memory_policy};
+                                    modifiers:m,key:k,paste:(p != 0) as u32};
                             }
-                        }
-                    }
-                    ["memory_policy", policy] => {
-                        if let Ok(value) = policy.parse::<u32>() {
-                            if value <= 2 { s.settings.memory_policy = value; }
                         }
                     }
                     ["usage", text, count, last, pinned] => {
@@ -124,8 +118,6 @@ impl State {
     fn save(&self) -> std::io::Result<()> {
         let s = self.settings;
         let mut out = format!("# REmoji preferences. Edit while REmoji is closed.\nsettings\t{}\t{}\t{}\t{}\t{}\n", s.tray,s.autostart,s.modifiers,s.key,s.paste);
-        // Separate record preserves the old settings row and its parser.
-        out.push_str(&format!("memory_policy\t{}\n", s.memory_policy));
         for (t,l) in &self.custom { out.push_str(&format!("custom\t{t}\t{l}\n")); }
         let mut entries: Vec<_> = self.usage.iter().collect();
         entries.sort_by(|a,b| a.0.cmp(b.0));
@@ -292,29 +284,23 @@ mod tests {
     #[test] fn settings_roundtrip() {
         let path=test_path(); let mut s=State::new(path.clone());
         s.settings.paste=0;
-        s.settings.memory_policy=1;
         s.usage.insert("👩🏽‍💻".into(),Usage{count:12,last:now(),pinned:true});
         s.save().unwrap();
         let other=State::new(path.clone());
         assert_eq!(other.settings.paste,0);
-        assert_eq!(other.settings.memory_policy,1);
         assert!(other.usage["👩🏽‍💻"].pinned);
         assert_eq!(other.usage["👩🏽‍💻"].count,12);
         let _=fs::remove_file(path);
     }
-    #[test] fn memory_policy_compatible_settings() {
+    #[test] fn obsolete_memory_policy_ignored() {
         let path=test_path();
-        // Existing v0.1.3 preferences must still parse without reset.
-        fs::write(&path, "settings\t0\t1\t2\t188\t0\n").unwrap();
-        let s=State::new(path.clone());
-        assert_eq!(s.settings,Settings {tray:0, autostart:1, modifiers:2, key:188, paste:0, memory_policy:0});
-        // Independent, order-insensitive memory policy record.
+        // Keep all user settings/history from 0.1.4, but drop its obsolete
+        // memory policy on the next save.
         fs::write(&path, "memory_policy\t2\nsettings\t0\t1\t2\t188\t0\n").unwrap();
         let s=State::new(path.clone());
-        assert_eq!(s.settings.memory_policy,2);
-        assert_eq!(s.settings.key,188);
-        fs::write(&path, "settings\t0\t1\t2\t188\t0\nmemory_policy\t999\n").unwrap();
-        assert_eq!(State::new(path.clone()).settings.memory_policy,0);
+        assert_eq!(s.settings,Settings {tray:0, autostart:1, modifiers:2, key:188, paste:0});
+        s.save().unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("memory_policy"));
         let _=fs::remove_file(path);
     }
     #[test] fn utf16_not_truncated_mid_surrogate() {

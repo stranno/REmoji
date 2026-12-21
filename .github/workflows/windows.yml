@@ -45,6 +45,7 @@ jobs:
             assets/emoji-atlas.png
             assets/emoji-atlas.map
             assets/emoji-atlas.catalog.tsv
+            assets/remoji.ico
             assets/FLUENT-LICENSE.txt
             assets/TWEMOJI-LICENSE.txt
           if-no-files-found: error
@@ -63,7 +64,7 @@ jobs:
       - name: Verify generated artwork files
         shell: pwsh
         run: |
-          foreach ($file in @('emoji-atlas.png', 'emoji-atlas.map', 'emoji-atlas.catalog.tsv', 'FLUENT-LICENSE.txt', 'TWEMOJI-LICENSE.txt')) {
+          foreach ($file in @('emoji-atlas.png', 'emoji-atlas.map', 'emoji-atlas.catalog.tsv', 'remoji.ico', 'FLUENT-LICENSE.txt', 'TWEMOJI-LICENSE.txt')) {
             if (!(Test-Path "assets/$file")) { throw "Missing generated asset: $file" }
           }
       - name: Install Rust

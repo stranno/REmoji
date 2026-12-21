@@ -15,6 +15,7 @@ from PIL import Image, PngImagePlugin
 TILE = 32
 COLS = 64
 EDGE = 1
+ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 TONES = dict(zip(range(0x1F3FB, 0x1F400),
                  ("Light", "Medium-Light", "Medium", "Medium-Dark", "Dark")))
 
@@ -86,15 +87,42 @@ def catalog(path):
     return rows
 
 
-def rasterize(path):
+def rasterize_svg(path, side):
     import cairosvg
-    side = TILE - 2 * EDGE
     png = cairosvg.svg2png(url=str(path), output_width=side, output_height=side)
     with Image.open(io.BytesIO(png)) as image:
         result = image.convert("RGBA")
     if result.size != (side, side) or not result.getbbox():
         raise ValueError(f"Empty or invalid artwork: {path}")
     return result
+
+
+def rasterize(path):
+    return rasterize_svg(path, TILE - 2 * EDGE)
+
+
+def generate_icon(fluent_root, output):
+    # U+1F60F, Smirking face, from the pinned Fluent Flat checkout.
+    folder = fluent_root / "assets" / "Smirking face"
+    source = flat_file(folder)
+    if source is None or codepoints(json.loads(
+            (folder / "metadata.json").read_text(encoding="utf-8-sig"))["unicode"]) != (0x1F60F,):
+        raise ValueError("Missing selected Fluent Flat application icon")
+    output.mkdir(parents=True, exist_ok=True)
+    # Rasterize from the vector independently at each native size; preserve
+    # transparent edges rather than interpolating the 30-pixel atlas tile.
+    images = [rasterize_svg(source, size) for size in ICON_SIZES]
+    icon = output / "remoji.ico"
+    sizes = [(size, size) for size in ICON_SIZES]
+    images[-1].save(icon, format="ICO", sizes=sizes, append_images=images[:-1])
+    with Image.open(icon) as result:
+        if result.ico.sizes() != set(sizes):
+            raise ValueError("Incorrect application icon sizes")
+        for size in sizes:
+            frame = result.ico.getimage(size).convert("RGBA")
+            if not frame.getbbox() or frame.getpixel((0, 0))[3] != 0:
+                raise ValueError(f"Invalid application icon: {size}")
+    print(f"Application icon: {icon.stat().st_size:,} bytes, sizes {ICON_SIZES}")
 
 
 def generate(catalog_path, fluent_root, twemoji_root, output, min_coverage=0.97):
@@ -164,3 +192,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     import cairosvg  # fail fast if dependency was not installed
     generate(args.catalog, args.fluent, args.twemoji, args.output)
+    generate_icon(args.fluent, args.output)

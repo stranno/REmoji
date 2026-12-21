@@ -36,3 +36,9 @@ The catalog-indexed source map identifies their respective contributions.
 The Actions artifact includes the upstream licenses as
 assets/FLUENT-LICENSE.txt and assets/TWEMOJI-LICENSE.txt. The embedded PNG
 also retains the Fluent MIT notice and Twemoji attribution.
+
+
+The application icon uses the Fluent Flat Smirking face (U+1F60F) from
+the same pinned Microsoft Fluent Emoji revision, rasterized at 16, 20,
+24, 32, 40, 48, 64, 128 and 256 pixels and embedded as a Windows icon
+resource. The same upstream Fluent MIT notice applies.

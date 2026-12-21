@@ -1,6 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=native/picker.cpp");
     println!("cargo:rerun-if-changed=assets/PxPlus_IBM_VGA8.ttf");
+    println!("cargo:rerun-if-changed=remoji.rc");
+    println!("cargo:rerun-if-changed=assets/remoji.ico");
     let dst = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("ui.ttf");
     let src = std::path::Path::new("assets/PxPlus_IBM_VGA8.ttf");
     if src.is_file() {
@@ -43,6 +45,15 @@ fn main() {
         println!("cargo:warning=No generated emoji atlas; using monochrome fallback");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // A Windows PE icon resource supplies Explorer, the class and tray.
+        // Generated artwork is mandatory in Actions; local builds without the
+        // asset may still use the standard application icon.
+        if std::path::Path::new("assets/remoji.ico").is_file() {
+            embed_resource::compile("remoji.rc", embed_resource::NONE)
+                .manifest_required().expect("compile application icon resource");
+        } else {
+            println!("cargo:warning=No generated application icon; using system icon");
+        }
         cc::Build::new()
             .cpp(true)
             .static_crt(true)

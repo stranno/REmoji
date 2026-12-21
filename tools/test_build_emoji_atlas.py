@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image
-from build_emoji_atlas import generate, fluent_index, normalize, rasterize
+from build_emoji_atlas import generate, fluent_index, normalize, rasterize, generate_icon, ICON_SIZES
 
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15" fill="#ffcc00"/></svg>'
@@ -63,6 +63,27 @@ class AtlasTests(unittest.TestCase):
                 self.assertEqual(atlas.getpixel((63, 1)), (0, 0, 0, 0))
                 self.assertEqual(atlas.getpixel((1, 33)), (255, 0, 0, 255))
                 self.assertIn("Fixture MIT", atlas.info["Fluent Emoji license"])
+
+    def test_icon_multiresolution(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            folder = root / "assets" / "Smirking face"
+            flat = folder / "Flat"
+            flat.mkdir(parents=True)
+            (folder / "metadata.json").write_text(json.dumps({"unicode": "1f60f"}))
+            (flat / "smirking_face_flat.svg").write_text(SVG)
+            def test_raster(path, side):
+                self.assertEqual(path, flat / "smirking_face_flat.svg")
+                image = Image.new("RGBA", (side, side))
+                image.paste((255, 204, 0, 255), (1, 1, side-1, side-1))
+                return image
+            with patch("build_emoji_atlas.rasterize_svg", side_effect=test_raster):
+                generate_icon(root, root / "out")
+            with Image.open(root / "out" / "remoji.ico") as ico:
+                self.assertEqual(ico.ico.sizes(), {(s,s) for s in ICON_SIZES})
+                for s in ICON_SIZES:
+                    self.assertEqual(ico.ico.getimage((s,s)).convert("RGBA").getpixel((s//2,s//2)),
+                                     (255,204,0,255))
 
     @unittest.skipUnless(importlib.util.find_spec("cairosvg"), "CairoSVG unavailable")
     def test_real_svg_raster(self):

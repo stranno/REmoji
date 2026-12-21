@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.5
+
+- Retain the atlas and target while hidden; remove the two experimental
+  release policies and ignore obsolete persisted policy records.
+- Copy the premultiplied WIC source directly into Direct2D by default,
+  without an application-owned full-size pixel buffer. Keep the buffered
+  path as a startup A/B switch and compatibility fallback.
+- Report WIC setup, combined direct decode/copy, buffered timings, explicit
+  staging bytes and memory snapshots before/after atlas loading and cleanup.
+- Generate the Fluent Flat Smirking face icon at nine native sizes and
+  embed it in the executable, window class and notification area.
+
 ## 0.1.4
 
 - Add a persistent, selectable memory policy: retain the full atlas for
