@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-struct Settings { uint32_t tray, autostart, modifiers, key, paste; };
+struct Settings { uint32_t tray, autostart, modifiers, key, paste, memory_policy; };
 extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
@@ -73,7 +73,12 @@ UINT page_offset=0, page_count=0;
 UINT64 page_cache_hits=0, page_cache_misses=0;
 enum class EmojiMode { Atlas, Monochrome, Direct };
 EmojiMode emoji_mode=EmojiMode::Atlas;
-bool atlas_failed=false, wic_com_initialized=false, release_on_hide=false;
+bool atlas_failed=false, wic_com_initialized=false;
+enum class MemoryPolicy : uint32_t { Retain=0, ReleaseAtlas=1, ReleaseGraphics=2 };
+MemoryPolicy memory_policy=MemoryPolicy::Retain;
+UINT64 memory_policy_changes=0, atlas_policy_releases=0, graphics_policy_releases=0;
+enum class OpeningState : UINT { RetainedAtlas, TargetOnly, ColdTarget, OtherRenderer };
+OpeningState opening_state=OpeningState::ColdTarget;
 UINT64 view_ready_tick=0, open_ready_tick=0;
 UINT64 fluent_draws=0, twemoji_draws=0, mono_fallback_draws=0;
 UINT64 atlas_failures=0, abandoned_views=0, mode_changes=0, atlas_loads=0;
@@ -162,11 +167,16 @@ double last_idle_ms=0;
 Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
 Samples atlas_decode_time,atlas_upload_time,atlas_creation_time,page_ready,open_ready;
 std::array<Samples,5> paint_by_tab;
+std::array<Samples,4> opens_by_resource_state;
+Samples memory_release_time;
 struct MemorySnapshot {
     bool valid=false;
     double working=0, private_commit=0;
 };
 MemorySnapshot memory_startup, memory_before_open, memory_after_hide;
+MemorySnapshot memory_before_policy_release, memory_after_policy_release;
+std::array<MemorySnapshot,3> memory_after_hide_by_policy;
+MemoryPolicy last_release_policy=MemoryPolicy::Retain;
 MemorySnapshot sample_memory(){
     PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
     if(!GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))return {};
@@ -215,6 +225,28 @@ void release_atlas(){
     release(emoji_atlas);atlas_width=atlas_height=0;
 }
 void discard_target(){release_atlas();release(brush);release(rt);}
+const wchar_t* memory_policy_name(MemoryPolicy policy){
+    switch(policy){
+    case MemoryPolicy::ReleaseAtlas:return L"Release atlas only";
+    case MemoryPolicy::ReleaseGraphics:return L"Release atlas and render target";
+    default:return L"Retain graphics (fast reopen)";
+    }
+}
+void apply_hidden_memory_policy(){
+    // All drawing is completed on this UI thread. Never evict resources while
+    // visible, and do not purge the process working set or Windows font caches.
+    if(shown)return;
+    const bool release_bitmap=memory_policy==MemoryPolicy::ReleaseAtlas&&emoji_atlas;
+    const bool release_target=memory_policy==MemoryPolicy::ReleaseGraphics&&(rt||emoji_atlas);
+    if(!release_bitmap&&!release_target)return;
+    memory_before_policy_release=sample_memory();
+    const UINT64 start=tick();
+    last_release_policy=memory_policy;
+    if(release_target){discard_target();++graphics_policy_releases;}
+    else{release_atlas();++atlas_policy_releases;}
+    memory_release_time.add(ms(tick()-start));
+    memory_after_policy_release=sample_memory();
+}
 bool use_atlas(){return emoji_mode==EmojiMode::Atlas&&!atlas_failed;}
 const wchar_t* mode_name(){
     if(emoji_mode==EmojiMode::Direct)return L"Direct color";
@@ -410,6 +442,8 @@ void move_selection(int delta){
     ensure_visible();if(old_offset!=offset)view_changed();redraw();
 }
 void paint(){
+    // A pending WM_PAINT must not recreate resources after a hidden eviction.
+    if(!shown){PAINTSTRUCT p{};BeginPaint(window,&p);EndPaint(window,&p);return;}
     const UINT64 paint_start=tick();
     const bool created=!rt;
     if(!make_target()){
@@ -436,7 +470,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 0.1.3",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 0.1.4",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -490,7 +524,11 @@ void paint(){
         }else paint_followup.add(duration);
         if(!capture){
             if(view_ready_tick){page_ready.add(ms(end-view_ready_tick));view_ready_tick=0;}
-            if(open_ready_tick){open_ready.add(ms(end-open_ready_tick));open_ready_tick=0;}
+            if(open_ready_tick){
+                const double opening=ms(end-open_ready_tick);
+                open_ready.add(opening);opens_by_resource_state[UINT(opening_state)].add(opening);
+                open_ready_tick=0;
+            }
         }
     }
 }
@@ -509,8 +547,9 @@ void hide_picker(bool restore){
     if(!shown)return;
     shown=false;capture=false;stop_scroll_drag();
     if(view_ready_tick)++abandoned_views;view_ready_tick=open_ready_tick=0;ShowWindow(window,SW_HIDE);
-    if(release_on_hide)discard_target();
+    apply_hidden_memory_policy();
     memory_after_hide=sample_memory();
+    memory_after_hide_by_policy[UINT(memory_policy)]=memory_after_hide;
     hide_tick=tick();idle_cpu_start=cpu_now();
     if(restore&&target&&IsWindow(target))SetForegroundWindow(target);
 }
@@ -563,6 +602,8 @@ void place(){
 void show_picker(bool from_hotkey=false){
     if(shown){hide_picker(true);return;}
     first_draw_tick=tick();open_ready_tick=first_draw_tick;memory_before_open=sample_memory();
+    opening_state=!use_atlas()?OpeningState::OtherRenderer:
+        !rt?OpeningState::ColdTarget:emoji_atlas?OpeningState::RetainedAtlas:OpeningState::TargetOnly;
     if(hide_tick){
         UINT64 dt=first_draw_tick-hide_tick;last_idle_ms=ms(dt);idle_gap.add(last_idle_ms);idle_sample_ticks+=dt;
         UINT64 cpu=cpu_now();if(cpu>=idle_cpu_start)idle_cpu_ticks+=cpu-idle_cpu_start;
@@ -631,7 +672,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 0.1.3 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 0.1.4 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -644,11 +685,29 @@ std::wstring stats(){
         out<<L"Working set: "<<pm.WorkingSetSize/mib<<L" MiB | peak: "<<pm.PeakWorkingSetSize/mib
            <<L" MiB | private commit: "<<pm.PrivateUsage/mib<<L" MiB\r\n";
     }
-    out<<L"Release graphics on hide: "<<(release_on_hide?L"yes":L"no")<<L"\r\n";
+    out<<L"Memory policy: "<<memory_policy_name(memory_policy)
+       <<L" | changes="<<memory_policy_changes
+       <<L" | saved="<<memory_policy_name(static_cast<MemoryPolicy>(settings.memory_policy))<<L"\r\n";
+    out<<L"Live graphics: target="<<(rt?L"yes":L"no")<<L" | atlas="<<(emoji_atlas?L"yes":L"no")
+       <<L" | policy atlas releases="<<atlas_policy_releases
+       <<L" | policy full releases="<<graphics_policy_releases<<L"\r\n";
     out<<L"Memory report state: "<<(shown?L"visible":L"hidden")<<L"\r\n";
     print_memory(out,L"Memory after startup (hidden)",memory_startup);
     print_memory(out,L"Memory before most recent open (hidden)",memory_before_open);
     print_memory(out,L"Memory immediately after last hide",memory_after_hide);
+    print_memory(out,L"Last hide / retain graphics",memory_after_hide_by_policy[0]);
+    print_memory(out,L"Last hide / release atlas only",memory_after_hide_by_policy[1]);
+    print_memory(out,L"Last hide / release all graphics",memory_after_hide_by_policy[2]);
+    if(memory_before_policy_release.valid&&memory_after_policy_release.valid){
+        out<<L"Last policy release: "<<memory_policy_name(last_release_policy)<<L"\r\n";
+        print_memory(out,L"Memory before policy release",memory_before_policy_release);
+        print_memory(out,L"Memory after policy release",memory_after_policy_release);
+        out<<L"Immediate memory difference (positive = freed): WS "
+           <<memory_before_policy_release.working-memory_after_policy_release.working
+           <<L" MiB | private "<<memory_before_policy_release.private_commit-memory_after_policy_release.private_commit
+           <<L" MiB\r\n";
+    }
+    memory_release_time.report(out,L"Memory policy release (elapsed)");
     double elapsed=ms(tick()-init_tick);
     if(elapsed>0)out<<L"Process CPU (lifetime, one core=100%): "<<double(cpu_now())/10000.0/elapsed*100<<L"%\r\n";
     if(idle_sample_ticks)out<<L"CPU during completed hidden intervals: "<<double(idle_cpu_ticks)/10000.0/ms(idle_sample_ticks)*100<<L"%\r\n";
@@ -657,7 +716,12 @@ std::wstring stats(){
     out<<L"Opens: "<<opens<<L" | queries: "<<searches<<L" | selections: "<<inserts<<L" | clipboard copies: "<<copies
        <<L" | paste input accepted: "<<pastes<<L" | copy/input failures: "<<failures<<L" | save failures: "<<saves_failed<<L"\r\n";
     open_latency.report(out,L"Open to first paint (complete page)");
-    open_ready.report(out,L"Open to first fully painted page");page_ready.report(out,L"View change to fully painted page");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
+    open_ready.report(out,L"Open to first fully painted page");
+    opens_by_resource_state[0].report(out,L"Open / started with atlas retained");
+    opens_by_resource_state[1].report(out,L"Open / started with target only");
+    opens_by_resource_state[2].report(out,L"Open / started without target");
+    opens_by_resource_state[3].report(out,L"Open / other renderer");
+    page_ready.report(out,L"View change to fully painted page");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
     target_creation.report(out,L"Render target creation");
     paint_first.report(out,L"First paint after opening");
     paint_followup.report(out,L"Subsequent paints");
@@ -689,10 +753,18 @@ std::wstring stats(){
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
 }
-enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_RELEASE_GRAPHICS,MENU_RELEASE_ON_HIDE};
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_RELEASE_GRAPHICS,MENU_MEMORY_RETAIN,MENU_MEMORY_ATLAS,MENU_MEMORY_FULL};
 void change_mode(EmojiMode mode){
     ++mode_changes;release_atlas();emoji_mode=mode;atlas_failed=false;
     view_changed();redraw();
+}
+void change_memory_policy(MemoryPolicy policy){
+    if(memory_policy!=policy)++memory_policy_changes;
+    memory_policy=policy;
+    settings.memory_policy=static_cast<uint32_t>(policy);
+    save_settings();
+    // Applies immediately when selecting from the tray, otherwise on next hide.
+    apply_hidden_memory_policy();
 }
 void menu(POINT p){
     HMENU m=CreatePopupMenu();if(!m)return;
@@ -714,9 +786,17 @@ void menu(POINT p){
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,L"Monocromo (comparación)");
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,L"Color directo (compatibilidad)");
         AppendMenuW(render_menu,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar atlas y superficie gráfica");
-        AppendMenuW(render_menu,MF_STRING|(release_on_hide?MF_CHECKED:0),MENU_RELEASE_ON_HIDE,L"Liberar gráficos al ocultar (prueba)");
+        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar atlas y superficie gráfica (prueba)");
         AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),L"Renderizado de emojis");
+    }
+    HMENU memory_menu=CreatePopupMenu();
+    if(memory_menu){
+        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_RETAIN,L"Mantener atlas (apertura rápida)");
+        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_ATLAS,L"Liberar solo el atlas al ocultar (menor RAM)");
+        AppendMenuW(memory_menu,MF_STRING,MENU_MEMORY_FULL,L"Liberar todos los gráficos al ocultar (prueba)");
+        CheckMenuRadioItem(memory_menu,MENU_MEMORY_RETAIN,MENU_MEMORY_FULL,
+            MENU_MEMORY_RETAIN+UINT(memory_policy),MF_BYCOMMAND);
+        AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(memory_menu),L"Consumo de memoria");
     }
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,MENU_QUIT,L"Salir de REmoji");
@@ -751,7 +831,9 @@ void menu(POINT p){
     case MENU_MONO:change_mode(EmojiMode::Monochrome);break;
     case MENU_DIRECT:change_mode(EmojiMode::Direct);break;
     case MENU_RELEASE_GRAPHICS:discard_target();if(shown){view_changed();redraw();}break;
-    case MENU_RELEASE_ON_HIDE:release_on_hide=!release_on_hide;if(release_on_hide&&!shown)discard_target();break;
+    case MENU_MEMORY_RETAIN:change_memory_policy(MemoryPolicy::Retain);break;
+    case MENU_MEMORY_ATLAS:change_memory_policy(MemoryPolicy::ReleaseAtlas);break;
+    case MENU_MEMORY_FULL:change_memory_policy(MemoryPolicy::ReleaseGraphics);break;
     case MENU_QUIT:DestroyWindow(window);return;
     default:break;
     }
@@ -858,6 +940,7 @@ extern "C" int remoji_native_run(){
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();
+    memory_policy=static_cast<MemoryPolicy>(settings.memory_policy);
     if(!init_drawing()){MessageBoxW(nullptr,L"Direct2D / DirectWrite initialization failed.",L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
     app_icon=LoadIconW(nullptr,IDI_APPLICATION);
     edit_brush=CreateSolidBrush(RGB(27,34,37));
@@ -887,7 +970,9 @@ extern "C" int remoji_native_run(){
             if(wcscmp(argv[i],L"--show")==0)show_now=true;
             else if(wcscmp(argv[i],L"--mono")==0)emoji_mode=EmojiMode::Monochrome;
             else if(wcscmp(argv[i],L"--direct-color")==0)emoji_mode=EmojiMode::Direct;
-            else if(wcscmp(argv[i],L"--release-on-hide")==0)release_on_hide=true;
+            else if(wcscmp(argv[i],L"--keep-atlas")==0)memory_policy=MemoryPolicy::Retain;
+            else if(wcscmp(argv[i],L"--release-atlas-on-hide")==0)memory_policy=MemoryPolicy::ReleaseAtlas;
+            else if(wcscmp(argv[i],L"--release-on-hide")==0)memory_policy=MemoryPolicy::ReleaseGraphics;
         }
         LocalFree(argv);
     }

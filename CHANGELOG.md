@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4
+
+- Add a persistent, selectable memory policy: retain the full atlas for
+  warm opens (default), release just the atlas when hidden, or release
+  all graphics as a diagnostic option. Keep the Direct2D target intact
+  in the atlas-only mode, with no pending hidden paints recreating it.
+- Measure actual release counts, before/after memory snapshots, post-hide
+  memory by policy and complete opening latency grouped by resource state.
+- Preserve previous settings, add session-only CLI memory policy overrides,
+  and test legacy, round-trip and invalid settings records.
+
 ## 0.1.3
 
 - Embed a build-time lossless 32-pixel emoji atlas using Fluent Flat, with

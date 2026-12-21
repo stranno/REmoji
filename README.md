@@ -134,24 +134,45 @@ the first visible emoji page needs it; Direct2D retains one bitmap, and
 the temporary decode buffer is discarded. Every subsequent page draws
 indexed rectangles in the same texture. No fill timer, LRU, on-demand
 color rasterization or persistent cache. The texture is retained across
-DPI changes and hidden intervals, unless the device is lost or graphics
-are explicitly released. A very high-DPI screen may show slight softness.
+DPI changes and, by default, hidden intervals, unless the device is lost
+or graphics are explicitly released. A very high-DPI screen may show
+slight softness.
 
 The menu **Renderizado de emojis** offers Fluent Flat, monochrome,
-direct system color, and graphics release options. These are session-only
-diagnostic settings. To compare on a fresh process, exit REmoji first:
+direct system color, and manual graphics release for comparison. These
+are session-only settings.
+
+The **Consumo de memoria** submenu has three mutually exclusive policies,
+saved in the existing settings file:
+
+- **Mantener atlas (apertura rápida)** (default): keep the bitmap and
+  Direct2D target between opens.
+- **Liberar solo el atlas al ocultar (menor RAM)**: drop the 15 MiB
+  source bitmap on hide, retain the Direct2D target and UI resources.
+  The PNG stays embedded and is decoded once on the next emoji page.
+- **Liberar todos los gráficos al ocultar (prueba)**: also release the
+  render target and brush, increasing cold-open cost. Diagnostic option.
+
+The selected policy applies immediately if the picker is hidden, otherwise
+on the next hide. Resource release is event-driven; there is no idle
+timer, forced working-set trim, nor request to clear Windows font/driver
+caches. Actual process memory reclaimed depends on the driver and OS.
+If a user runs an older release, the original settings record is preserved
+and the additional memory-policy record is safely ignored.
+
+For a fresh process, exit REmoji first. These switches override the
+saved policy for this session without rewriting it:
 
 ```powershell
-.\remoji.exe --show
+.\remoji.exe --keep-atlas --show
+.\remoji.exe --release-atlas-on-hide --show
+.\remoji.exe --release-on-hide --show
 .\remoji.exe --mono --show
 .\remoji.exe --direct-color --show
-.\remoji.exe --release-on-hide
 ```
 
 The mode flags must be supplied at first launch; a second invocation
-only shows the existing process. Release-on-hide is off by default to
-preserve fast warm reopening. It releases the app's surfaces and atlas,
-not all internal Windows font/driver allocations.
+only shows the existing process.
 
 ## Performance / testing
 
@@ -167,7 +188,13 @@ paint commands vs EndDraw, first vs subsequent paints, paint times by tab
 and visible-page cache hits/misses. Version 0.1.3 measures the complete first paint, page readiness, embedded
 PNG bytes, artwork coverage by collection, texture bytes, WIC decode time,
 Direct2D bitmap creation and fallback draws. First-paint latency includes
-atlas loading when needed; paint command generation excludes it.
+atlas loading when needed; paint command generation excludes it. Version
+0.1.4 reports the active/saved memory policy, live graphics, latest
+post-hide memory per policy, snapshots immediately before/after actual
+release, release elapsed time, and full-page latency grouped by resources
+held at the start of opening. Compare separate fresh processes with
+Fluent Flat left selected; copy one report from the tray after hiding
+to compare resident memory without mixing renderer caches.
 The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling
