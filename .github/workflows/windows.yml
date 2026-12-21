@@ -11,10 +11,61 @@ permissions:
   contents: read
 
 jobs:
+  emoji-atlas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install atlas generator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-cairosvg python3-pil
+      - name: Test atlas generator
+        run: /usr/bin/python3 -m unittest discover -s tools -p 'test_*.py'
+      - name: Fetch pinned flat emoji sources
+        shell: bash
+        run: |
+          # Partial, sparse checkouts avoid downloading the huge Fluent 3D assets.
+          git init "$RUNNER_TEMP/fluent"
+          git -C "$RUNNER_TEMP/fluent" remote add origin https://github.com/microsoft/fluentui-emoji.git
+          git -C "$RUNNER_TEMP/fluent" fetch --depth=1 --filter=blob:none origin 1ffb34c752ecf5d402f04cfb4b392c77f57c54bc
+          git -C "$RUNNER_TEMP/fluent" sparse-checkout set --no-cone '/LICENSE' '/assets/*/metadata.json' '/assets/**/Flat/*.svg'
+          git -C "$RUNNER_TEMP/fluent" checkout --detach FETCH_HEAD
+          git init "$RUNNER_TEMP/twemoji"
+          git -C "$RUNNER_TEMP/twemoji" remote add origin https://github.com/jdecked/twemoji.git
+          git -C "$RUNNER_TEMP/twemoji" fetch --depth=1 --filter=blob:none origin 7407fa31c51be5ab45626b8ab5554d50cc8073f6
+          git -C "$RUNNER_TEMP/twemoji" sparse-checkout set --no-cone '/LICENSE-GRAPHICS' '/assets/svg/*.svg'
+          git -C "$RUNNER_TEMP/twemoji" checkout --detach FETCH_HEAD
+      - name: Generate the lossless atlas
+        run: |
+          /usr/bin/python3 tools/build_emoji_atlas.py --fluent "$RUNNER_TEMP/fluent" --twemoji "$RUNNER_TEMP/twemoji"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emoji-atlas
+          path: |
+            assets/emoji-atlas.png
+            assets/emoji-atlas.map
+            assets/emoji-atlas.catalog.tsv
+            assets/FLUENT-LICENSE.txt
+            assets/TWEMOJI-LICENSE.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   windows-x64:
+    needs: emoji-atlas
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: emoji-atlas
+          path: assets
+      - name: Verify generated artwork files
+        shell: pwsh
+        run: |
+          foreach ($file in @('emoji-atlas.png', 'emoji-atlas.map', 'emoji-atlas.catalog.tsv', 'FLUENT-LICENSE.txt', 'TWEMOJI-LICENSE.txt')) {
+            if (!(Test-Path "assets/$file")) { throw "Missing generated asset: $file" }
+          }
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Select stable
@@ -37,5 +88,7 @@ jobs:
             target/release/remoji.exe
             THIRD_PARTY_NOTICES.md
             assets/FONT-LICENSE.txt
+            assets/FLUENT-LICENSE.txt
+            assets/TWEMOJI-LICENSE.txt
             data/UNICODE-LICENSE.txt
           if-no-files-found: error

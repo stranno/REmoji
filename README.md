@@ -47,8 +47,8 @@ to their dictionary. The catalog includes all 3,782 fully qualified Emoji
 15.1 entries and standalone components, including flags and sequences,
 plus a curated kaomoji/ASCII/symbol catalog. English names and a starter
 set of Spanish search aliases are included; Spanish aliases are not yet
-a complete CLDR translation. The installed version of Segoe UI Emoji and
-the receiving application determine actual glyph availability.
+a complete CLDR translation. The picker displays embedded artwork where available. The receiving
+application and its font still determine how pasted Unicode is displayed.
 
 Selection copies the complete Unicode string to the clipboard. If the picker
 was opened with a hotkey, the original window regains focus and automatic
@@ -102,24 +102,43 @@ The offline Emoji 15.1 dictionary is derived from Unicode emoji-test.txt.
 To regenerate the table with a newer version, run
 `python data/generate.py path/to/emoji-test.txt`, then update the documented
 version and corresponding test count. The picker itself never downloads
-anything.
+anything. The Linux Actions artwork job fetches sparse checkouts at
+pinned revisions, validates the catalog and generates the image with
+CairoSVG/Pillow. A local build may use the generated files in `assets/`
+(`emoji-atlas.png`, `emoji-atlas.map`, `emoji-atlas.catalog.tsv`); without
+them the default renderer falls back to monochrome. To regenerate offline
+from local upstream checkouts:
+
+```bash
+python tools/build_emoji_atlas.py --fluent path/to/fluentui-emoji --twemoji path/to/twemoji
+```
+
+See THIRD_PARTY_NOTICES.md for artwork provenance and licenses.
 
 ## Emoji rendering
 
-Color emojis in the default mode are rendered on demand into a small
-software WIC/Direct2D surface and uploaded into a bounded 128-tile atlas
-(about 1.1 MiB of raw bitmap data at 96 DPI, not total process memory).
-The color atlas is reused until device/DPI changes or explicitly released.
-During fast scrolling, cached tiles remain visible; uncached cells show
-a loading dot and are filled after movement stops in small event-driven
-batches. This keeps incomplete frames distinct from fully rendered pages.
-A single unusually expensive glyph can still exceed the soft batch budget.
-The exact color support and runtime performance depend on the Windows
-graphics stack; on a failure the picker falls back to monochrome and
-reports the HRESULT. Direct color remains available for compatibility.
+The Actions build generates a single lossless PNG sprite atlas ahead of time,
+then embeds it and a catalog-indexed source map in the executable. Microsoft's
+**Fluent Emoji Flat** is the primary artwork; Twemoji 15.1 supplies exact
+Unicode matches missing from Fluent (including country flags). Neither
+gradients from Fluent Color nor its 3D assets are used. Unavailable artwork
+falls back immediately to system monochrome, without changing the Unicode
+string copied to the clipboard. The build checks coverage and lists missing
+entries; it fails below 97% overall artwork coverage or 50% Fluent coverage.
 
-The menu **Renderizado de emojis** offers color with cache, monochrome,
-direct color, and graphics release options. These are session-only
+Each tile is 32 × 32 pixels (30 × 30 artwork plus a transparent border);
+3,782 entries fit in one 2048 × 1920 atlas, exactly 15 MiB of raw
+premultiplied pixel data. The compressed PNG size is printed by Actions
+and reported by the application. Windows WIC decodes the atlas only when
+the first visible emoji page needs it; Direct2D retains one bitmap, and
+the temporary decode buffer is discarded. Every subsequent page draws
+indexed rectangles in the same texture. No fill timer, LRU, on-demand
+color rasterization or persistent cache. The texture is retained across
+DPI changes and hidden intervals, unless the device is lost or graphics
+are explicitly released. A very high-DPI screen may show slight softness.
+
+The menu **Renderizado de emojis** offers Fluent Flat, monochrome,
+direct system color, and graphics release options. These are session-only
 diagnostic settings. To compare on a fresh process, exit REmoji first:
 
 ```powershell
@@ -145,9 +164,10 @@ initialization, filter, paint CPU submission, selection/clipboard dispatch,
 and hotkey-to-first-successful-paint latency. Version 0.1.1 adds memory
 snapshots after startup, before opening and after hiding, target creation,
 paint commands vs EndDraw, first vs subsequent paints, paint times by tab
-and visible-page cache hits/misses. Version 0.1.2 distinguishes first
-paint (potentially containing loading dots) from full visible-page readiness,
-one-tile rasterization/upload, incremental batches, and atlas diagnostics.
+and visible-page cache hits/misses. Version 0.1.3 measures the complete first paint, page readiness, embedded
+PNG bytes, artwork coverage by collection, texture bytes, WIC decode time,
+Direct2D bitmap creation and fallback draws. First-paint latency includes
+atlas loading when needed; paint command generation excludes it.
 The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling

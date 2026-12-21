@@ -25,6 +25,9 @@ struct Settings { uint32_t tray, autostart, modifiers, key, paste; };
 extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
+    const uint8_t* remoji_atlas_data(uint32_t*);
+    const uint8_t* remoji_atlas_sources(uint32_t*);
+    uint32_t remoji_item_id(uint32_t);
     void remoji_query(uint32_t, const wchar_t*, uint32_t);
     uint32_t remoji_count();
     uint32_t remoji_catalog_count();
@@ -39,11 +42,8 @@ extern "C" {
 namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_REOPEN = WM_APP + 2;
-constexpr UINT_PTR EMOJI_FILL_TIMER=71;
-constexpr UINT ATLAS_COLS=8, ATLAS_ROWS=16, ATLAS_CAPACITY=ATLAS_COLS*ATLAS_ROWS;
-constexpr float TILE_WIDTH=56.f,TILE_HEIGHT=40.f;
-constexpr double QUIET_MS=75., BATCH_BUDGET_MS=12.;
-constexpr UINT MAX_BATCH=4;
+constexpr UINT ATLAS_COLS=64, ATLAS_TILE=32;
+constexpr float EMOJI_DIP=32.f;
 constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
 constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
 constexpr float WIDTH=524, HEIGHT=407, GRID_TOP=88, GRID_BOTTOM=341;
@@ -66,25 +66,20 @@ bool scroll_dragging=false;
 float scroll_grab=0;
 int wheel_remainder=0;
 UINT64 view_revision=0;
-struct PageCell { wchar_t value[256]{}; UINT kind=0; bool pinned=false; };
+struct PageCell { wchar_t value[256]{}; UINT kind=0, id=UINT(-1); bool pinned=false; };
 std::array<PageCell,40> page_cells{};
 UINT64 page_revision=UINT64(-1);
 UINT page_offset=0, page_count=0;
 UINT64 page_cache_hits=0, page_cache_misses=0;
 enum class EmojiMode { Atlas, Monochrome, Direct };
 EmojiMode emoji_mode=EmojiMode::Atlas;
-bool atlas_failed=false, fill_timer_armed=false, wic_com_initialized=false, release_on_hide=false;
-UINT64 view_ready_tick=0, last_view_change=0, open_ready_tick=0;
-UINT64 atlas_clock=0, atlas_hits=0, atlas_misses=0, atlas_evictions=0, atlas_tiles=0;
-UINT64 atlas_coloured=0, atlas_empty=0, atlas_failures=0, abandoned_views=0, mode_changes=0;
+bool atlas_failed=false, wic_com_initialized=false, release_on_hide=false;
+UINT64 view_ready_tick=0, open_ready_tick=0;
+UINT64 fluent_draws=0, twemoji_draws=0, mono_fallback_draws=0;
+UINT64 atlas_failures=0, abandoned_views=0, mode_changes=0, atlas_loads=0;
 HRESULT atlas_last_error=S_OK;
-struct AtlasSlot { wchar_t value[32]{}; UINT64 stamp=0; };
-std::array<AtlasSlot,ATLAS_CAPACITY> atlas_slots{};
-UINT tile_px_w=0,tile_px_h=0;
+UINT atlas_width=0,atlas_height=0;
 IWICImagingFactory* wic_factory=nullptr;
-IWICBitmap* emoji_surface=nullptr;
-ID2D1RenderTarget* emoji_raster=nullptr;
-ID2D1SolidColorBrush* emoji_raster_brush=nullptr;
 ID2D1Bitmap* emoji_atlas=nullptr;
 UINT64 opens=0, searches=0, inserts=0, pastes=0, copies=0, failures=0, saves_failed=0;
 UINT64 init_tick=0, first_draw_tick=0, hide_tick=0, idle_cpu_start=0, idle_sample_ticks=0, idle_cpu_ticks=0;
@@ -165,7 +160,7 @@ struct Samples {
 Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_after_long_idle;
 double last_idle_ms=0;
 Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
-Samples raster_tile_time,raster_batch_time,atlas_creation_time,page_ready,open_ready;
+Samples atlas_decode_time,atlas_upload_time,atlas_creation_time,page_ready,open_ready;
 std::array<Samples,5> paint_by_tab;
 struct MemorySnapshot {
     bool valid=false;
@@ -216,36 +211,31 @@ bool init_drawing(){
       format(&title_font,ui_family.c_str(),17,false,coll)&&format(&emoji_font,L"Segoe UI Emoji",27,true)&&
       format(&kao_font,L"Consolas",15,true)&&format(&symbol_font,L"Segoe UI Symbol",23,true);
 }
-void cancel_fill(){
-    if(fill_timer_armed){KillTimer(window,EMOJI_FILL_TIMER);fill_timer_armed=false;}
-}
-void atlas_error(HRESULT hr);
-void arm_fill(UINT delay=10){
-    if(shown&&!capture&&!scroll_dragging&&!menu_active&&!atlas_failed&&emoji_mode==EmojiMode::Atlas&&!fill_timer_armed){
-        fill_timer_armed=SetTimer(window,EMOJI_FILL_TIMER,std::max<UINT>(10,delay),nullptr)!=0;
-        if(!fill_timer_armed){atlas_error(E_FAIL);InvalidateRect(window,nullptr,FALSE);}
-    }
-}
 void release_atlas(){
-    cancel_fill();release(emoji_atlas);release(emoji_raster_brush);
-    release(emoji_raster);release(emoji_surface);
-    for(auto& slot:atlas_slots)slot.stamp=0;
-    tile_px_w=tile_px_h=0;
+    release(emoji_atlas);atlas_width=atlas_height=0;
 }
 void discard_target(){release_atlas();release(brush);release(rt);}
 bool use_atlas(){return emoji_mode==EmojiMode::Atlas&&!atlas_failed;}
 const wchar_t* mode_name(){
     if(emoji_mode==EmojiMode::Direct)return L"Direct color";
     if(emoji_mode==EmojiMode::Monochrome)return L"Monochrome";
-    return atlas_failed?L"Monochrome (atlas failed)":L"Software raster + bounded color atlas";
+    return atlas_failed?L"Monochrome (atlas failed)":L"Embedded Fluent Flat + Twemoji atlas";
 }
 void atlas_error(HRESULT hr){
     atlas_last_error=hr;++atlas_failures;atlas_failed=true;release_atlas();
 }
+UINT atlas_source(UINT id){
+    uint32_t count=0;const uint8_t* sources=remoji_atlas_sources(&count);
+    return id<count?sources[id]:0;
+}
 bool ensure_atlas(){
     if(emoji_atlas)return true;
     if(!rt||!use_atlas())return false;
-    UINT64 start=tick();HRESULT hr=S_OK;
+    const UINT64 start=tick();HRESULT hr=S_OK;
+    uint32_t length=0,count=0;
+    const uint8_t* data=remoji_atlas_data(&length);
+    remoji_atlas_sources(&count);
+    if(!length||!count){atlas_error(E_FAIL);return false;}
     if(!wic_factory){
         if(!wic_com_initialized){
             hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
@@ -255,81 +245,48 @@ bool ensure_atlas(){
         if(SUCCEEDED(hr))hr=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
             IID_PPV_ARGS(&wic_factory));
     }
-    tile_px_w=UINT(std::max(1,px(TILE_WIDTH)));tile_px_h=UINT(std::max(1,px(TILE_HEIGHT)));
-    if(SUCCEEDED(hr))hr=wic_factory->CreateBitmap(tile_px_w,tile_px_h,GUID_WICPixelFormat32bppPBGRA,
-        WICBitmapCacheOnLoad,&emoji_surface);
-    const auto pixel_format=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
-    auto raster_props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,pixel_format,
-        96.f*float(tile_px_w)/TILE_WIDTH,96.f*float(tile_px_h)/TILE_HEIGHT);
-    if(SUCCEEDED(hr))hr=d2d->CreateWicBitmapRenderTarget(emoji_surface,raster_props,&emoji_raster);
+    IWICStream* stream=nullptr;IWICBitmapDecoder* decoder=nullptr;
+    IWICBitmapFrameDecode* frame=nullptr;IWICFormatConverter* converter=nullptr;
+    UINT width=0,height=0;
+    if(SUCCEEDED(hr))hr=wic_factory->CreateStream(&stream);
+    // WIC accepts a mutable pointer for the stream interface; this decoder only reads it.
+    if(SUCCEEDED(hr))hr=stream->InitializeFromMemory(const_cast<BYTE*>(data),length);
+    if(SUCCEEDED(hr))hr=wic_factory->CreateDecoderFromStream(stream,nullptr,WICDecodeMetadataCacheOnDemand,&decoder);
+    if(SUCCEEDED(hr))hr=decoder->GetFrame(0,&frame);
+    if(SUCCEEDED(hr))hr=frame->GetSize(&width,&height);
+    if(SUCCEEDED(hr)&&(width!=ATLAS_COLS*ATLAS_TILE||height!=((count+ATLAS_COLS-1)/ATLAS_COLS)*ATLAS_TILE||
+        width>rt->GetMaximumBitmapSize()||height>rt->GetMaximumBitmapSize()))hr=E_INVALIDARG;
+    if(SUCCEEDED(hr))hr=wic_factory->CreateFormatConverter(&converter);
+    if(SUCCEEDED(hr))hr=converter->Initialize(frame,GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,nullptr,0.,WICBitmapPaletteTypeCustom);
+    // One temporary CPU allocation for the decoded pixels. WIC objects and pixels
+    // are released as soon as the texture has been created; there is no CPU atlas.
+    std::vector<BYTE> pixels;
     if(SUCCEEDED(hr)){
-        emoji_raster->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        hr=emoji_raster->CreateSolidColorBrush(color(0xe9f0e9),&emoji_raster_brush);
+        pixels.resize(size_t(width)*height*4);
+        hr=converter->CopyPixels(nullptr,width*4,UINT(pixels.size()),pixels.data());
     }
-    const auto bitmap_props=D2D1::BitmapProperties(pixel_format,96.f,96.f);
-    if(SUCCEEDED(hr))hr=rt->CreateBitmap(D2D1::SizeU(tile_px_w*ATLAS_COLS,tile_px_h*ATLAS_ROWS),
-        nullptr,0,&bitmap_props,&emoji_atlas);
-    if(FAILED(hr)){atlas_error(hr);return false;}
-    atlas_creation_time.add(ms(tick()-start));return true;
-}
-int atlas_lookup(const wchar_t* value,bool touch=false){
-    if(!emoji_atlas)return -1;
-    for(UINT i=0;i<ATLAS_CAPACITY;i++){
-        auto& slot=atlas_slots[i];
-        if(slot.stamp&&wcscmp(slot.value,value)==0){if(touch)slot.stamp=++atlas_clock;return int(i);}
-    }
-    return -1;
-}
-UINT atlas_choose_slot(){
-    UINT oldest=0;
-    for(UINT i=0;i<ATLAS_CAPACITY;i++){
-        if(!atlas_slots[i].stamp)return i;
-        if(atlas_slots[i].stamp<atlas_slots[oldest].stamp)oldest=i;
-    }
-    return oldest;
-}
-bool rasterize_emoji(const wchar_t* value){
-    if(!use_atlas()||!ensure_atlas())return false;
-    if(atlas_lookup(value)>=0)return true;
-    const size_t len=wcslen(value);
-    if(!len||len>=std::size(atlas_slots[0].value)){atlas_error(E_INVALIDARG);return false;}
-    UINT64 start=tick();
-    const UINT slot=atlas_choose_slot();
-    emoji_raster->BeginDraw();emoji_raster->Clear(D2D1::ColorF(0.f,0.f,0.f,0.f));
-    emoji_raster->DrawText(value,UINT32(len),emoji_font,D2D1::RectF(0,0,TILE_WIDTH,TILE_HEIGHT),emoji_raster_brush,
-        static_cast<D2D1_DRAW_TEXT_OPTIONS>(D2D1_DRAW_TEXT_OPTIONS_CLIP|D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT));
-    HRESULT hr=emoji_raster->EndDraw();
-    if(FAILED(hr)){atlas_error(hr);return false;}
-    WICRect r{0,0,INT(tile_px_w),INT(tile_px_h)};IWICBitmapLock* lock=nullptr;
-    hr=emoji_surface->Lock(&r,WICBitmapLockRead,&lock);
-    UINT stride=0, size=0;BYTE* bytes=nullptr;bool nonempty=false,coloured=false;
-    if(SUCCEEDED(hr))hr=lock->GetStride(&stride);
-    if(SUCCEEDED(hr))hr=lock->GetDataPointer(&size,&bytes);
-    if(SUCCEEDED(hr)&&(!bytes||stride<tile_px_w*4||UINT64(size)<UINT64(stride)*(tile_px_h-1)+tile_px_w*4))
-        hr=E_FAIL;
+    release(converter);release(frame);release(decoder);release(stream);
+    const UINT64 decoded=tick();
     if(SUCCEEDED(hr)){
-        // Keep this diagnostic tied to the small raster tile; no scan of the atlas.
-        for(UINT y=0;y<tile_px_h;y++)for(UINT x=0;x<tile_px_w;x++){
-            const BYTE* p=bytes+size_t(y)*stride+x*4;
-            if(p[3]){nonempty=true;if(std::max({p[0],p[1],p[2]})-std::min({p[0],p[1],p[2]})>12)coloured=true;}
-        }
-        const UINT x=(slot%ATLAS_COLS)*tile_px_w,y=(slot/ATLAS_COLS)*tile_px_h;
-        D2D1_RECT_U dst{x,y,x+tile_px_w,y+tile_px_h};
-        hr=emoji_atlas->CopyFromMemory(&dst,bytes,stride);
+        atlas_decode_time.add(ms(decoded-start));
+        auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+            D2D1_ALPHA_MODE_PREMULTIPLIED),96.f,96.f);
+        hr=rt->CreateBitmap(D2D1::SizeU(width,height),pixels.data(),width*4,&props,&emoji_atlas);
     }
-    release(lock);
     if(FAILED(hr)){atlas_error(hr);return false;}
-    if(atlas_slots[slot].stamp)++atlas_evictions;
-    wcscpy_s(atlas_slots[slot].value,value);atlas_slots[slot].stamp=++atlas_clock;
-    ++atlas_tiles;if(coloured)++atlas_coloured;if(!nonempty)++atlas_empty;
-    raster_tile_time.add(ms(tick()-start));return true;
+    atlas_upload_time.add(ms(tick()-decoded));atlas_creation_time.add(ms(tick()-start));
+    atlas_width=width;atlas_height=height;++atlas_loads;atlas_last_error=S_OK;
+    return true;
 }
-void paint_atlas_tile(UINT slot,float x,float y,float width,float height){
-    // Atlas DPI is 96, so source rectangles are expressed in exact pixel coordinates.
-    float left=float((slot%ATLAS_COLS)*tile_px_w),top=float((slot/ATLAS_COLS)*tile_px_h);
-    D2D1_RECT_F src=D2D1::RectF(left,top,left+tile_px_w,top+tile_px_h);
-    float w=std::min(width,TILE_WIDTH),h=std::min(height,TILE_HEIGHT);
-    D2D1_RECT_F dst=D2D1::RectF(x+(width-w)*.5f,y+(height-h)*.5f,x+(width+w)*.5f,y+(height+h)*.5f);
+void paint_atlas_tile(UINT id,float x,float y,float width,float height){
+    // Fixed 96-DPI source bitmap; a transparent one-pixel border prevents
+    // adjacent tiles from bleeding when scaled on higher-DPI screens.
+    const float left=float((id%ATLAS_COLS)*ATLAS_TILE),top=float((id/ATLAS_COLS)*ATLAS_TILE);
+    const D2D1_RECT_F src=D2D1::RectF(left,top,left+ATLAS_TILE,top+ATLAS_TILE);
+    const float side=std::min({width,height,EMOJI_DIP});
+    const D2D1_RECT_F dst=D2D1::RectF(x+(width-side)*.5f,y+(height-side)*.5f,
+        x+(width+side)*.5f,y+(height+side)*.5f);
     rt->DrawBitmap(emoji_atlas,&dst,1.f,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&src);
 }
 bool make_target(){
@@ -366,9 +323,9 @@ void ensure_visible(){
     offset=std::min(offset,max_offset);
 }
 void redraw(){if(shown)InvalidateRect(window,nullptr,FALSE);}
-void view_changed(bool debounce=true){
-    cancel_fill();if(view_ready_tick)++abandoned_views;
-    view_ready_tick=tick();last_view_change=debounce?view_ready_tick:0;
+void view_changed(){
+    if(view_ready_tick)++abandoned_views;
+    view_ready_tick=tick();
 }
 UINT total_rows(){return result_count?1+(result_count-1)/columns():0;}
 UINT max_scroll_row(){UINT total=total_rows();return total>rows()?total-rows():0;}
@@ -397,7 +354,7 @@ void stop_scroll_drag(){
     bool was=scroll_dragging;
     scroll_dragging=false;
     if(was&&GetCapture()==window)ReleaseCapture();
-    if(was){last_view_change=0;redraw();}
+    if(was)redraw();
 }
 void scroll_drag_to(float y){
     auto s=scrollbar();float span=s.track_height-s.thumb_height;
@@ -411,7 +368,7 @@ void scroll_press(float y){
     if(y<GRID_TOP+SCROLL_BUTTON)scroll_rows(-1);
     else if(y>=GRID_BOTTOM-SCROLL_BUTTON)scroll_rows(1);
     else if(y>=s.thumb_top&&y<s.thumb_top+s.thumb_height){
-        scroll_dragging=true;cancel_fill();scroll_grab=y-s.thumb_top;SetCapture(window);redraw();
+        scroll_dragging=true;scroll_grab=y-s.thumb_top;SetCapture(window);redraw();
     }else if(y<s.thumb_top)scroll_rows(-int(rows()));
     else scroll_rows(int(rows()));
 }
@@ -434,45 +391,23 @@ void snapshot_page(){
     for(UINT n=0;n<page_count;n++){
         auto& cell=page_cells[n];cell.value[0]=0;
         remoji_item(offset+n,0,cell.value,UINT(std::size(cell.value)));
-        cell.kind=remoji_kind(offset+n);cell.pinned=remoji_pinned(offset+n);
+        cell.kind=remoji_kind(offset+n);cell.id=remoji_item_id(offset+n);cell.pinned=remoji_pinned(offset+n);
     }
 }
-void query(bool reset=true,bool debounce=true){
+void query(){
     if(scroll_dragging)stop_scroll_drag();
     wchar_t q[256]{};GetWindowTextW(edit,q,256);
     UINT64 start=tick();remoji_query(tab,q,uint32_t(wcslen(q)));
     result_count=remoji_count();++view_revision;search_latency.add(ms(tick()-start));++searches;
-    if(reset)selected=offset=0;ensure_visible();view_changed(debounce);redraw();
+    selected=offset=0;ensure_visible();view_changed();redraw();
 }
-void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query(true,false);}
+void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query();}
 void move_selection(int delta){
     if(!result_count)return;
     int64_t n=int64_t(selected)+delta;
     selected=UINT(std::clamp<int64_t>(n,0,int64_t(result_count)-1));
     const UINT old_offset=offset;
     ensure_visible();if(old_offset!=offset)view_changed();redraw();
-}
-void fill_visible(){
-    cancel_fill();
-    if(!shown||capture||scroll_dragging||menu_active||!use_atlas()||!rt)return;
-    const double quiet=last_view_change?ms(tick()-last_view_change):QUIET_MS;
-    if(quiet<QUIET_MS){arm_fill(UINT(QUIET_MS-quiet)+1);return;}
-    snapshot_page();
-    const UINT64 start=tick();
-    if(!ensure_atlas()){redraw();return;}
-    UINT produced=0;
-    // The selected cell has priority, then the remaining cells in viewport order.
-    UINT priority=(selected>=offset&&selected-offset<page_count)?selected-offset:0;
-    for(UINT n=0;n<page_count;n++){
-        const UINT i=(n==0)?priority:(n<=priority?n-1:n);
-        const auto& cell=page_cells[i];
-        if(cell.kind!=1||atlas_lookup(cell.value)>=0)continue;
-        if(!rasterize_emoji(cell.value)){redraw();return;}
-        ++produced;
-        if(produced>=MAX_BATCH||ms(tick()-start)>=BATCH_BUDGET_MS)break;
-    }
-    if(produced){raster_batch_time.add(ms(tick()-start));redraw();}
-    // The next successful paint requests another bounded batch if necessary.
 }
 void paint(){
     const UINT64 paint_start=tick();
@@ -489,9 +424,19 @@ void paint(){
     if(created)target_creation.add(ms(tick()-paint_start));
     PAINTSTRUCT p{};BeginPaint(window,&p);
     UINT64 start=tick();
-    UINT missing=0;
+    // Decode only on the first visible emoji page, before drawing any cell.
+    // The complete atlas is available on that same frame.
+    if(!capture){
+        snapshot_page();
+        if(use_atlas()){
+            for(UINT n=0;n<page_count;n++){
+                if(page_cells[n].kind==1){ensure_atlas();break;}
+            }
+        }
+    }
+    const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 0.1.2",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 0.1.3",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -503,21 +448,17 @@ void paint(){
     line(10,TAB_BOTTOM,WIDTH-10,TAB_BOTTOM,0x456259);
     if(!capture){
         if(!result_count)text(L"No hay resultados.",regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
-        snapshot_page();
         const UINT cols=columns();
         for(UINT n=0;n<page_count;n++){
             UINT i=offset+n;float x=GRID_LEFT+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
             if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
             const auto& cell=page_cells[n];
-            if(cell.kind==1&&use_atlas()){
-                int slot=atlas_lookup(cell.value,true);
-                if(slot>=0){++atlas_hits;paint_atlas_tile(UINT(slot),x+3,y+1,cell_w()-6,cell_h()-2);}
-                else{
-                    ++atlas_misses;++missing;
-                    // Do not invoke the expensive font renderer while scrolling.
-                    rect(x+cell_w()*.5f-1.5f,y+cell_h()*.5f-1.5f,3,3,0x43524f);
-                }
+            const UINT source=cell.kind==1&&use_atlas()&&emoji_atlas?atlas_source(cell.id):0;
+            if(source){
+                if(source==1)++fluent_draws;else ++twemoji_draws;
+                paint_atlas_tile(cell.id,x+3,y+1,cell_w()-6,cell_h()-2);
             }else{
+                if(cell.kind==1&&emoji_mode==EmojiMode::Atlas)++mono_fallback_draws;
                 auto* font=cell.kind==1?emoji_font:cell.kind==3?symbol_font:kao_font;
                 text(cell.value,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,
                     cell.kind==1&&emoji_mode==EmojiMode::Direct);
@@ -525,7 +466,6 @@ void paint(){
             if(cell.pinned)text(L"*",small_font,x+4,y,12,12,0xe9d783);
         }
         paint_scrollbar();
-        if(missing)text(L"Cargando...",small_font,WIDTH-200,2,94,25,0x9ba8b5);
     }
     line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
     wchar_t description[256]{}, count[64]{};
@@ -541,7 +481,7 @@ void paint(){
     if(SUCCEEDED(hr)){
         UINT64 end=tick();double duration=ms(end-start);
         paint_latency.add(duration);
-        paint_commands.add(ms(enddraw_start-start));
+        paint_commands.add(ms(enddraw_start-command_start));
         paint_enddraw.add(ms(enddraw_end-enddraw_start));
         paint_by_tab[tab].add(duration);
         if(first_draw_tick){
@@ -549,12 +489,8 @@ void paint(){
             open_latency.add(opening);if(last_idle_ms>=300000)open_after_long_idle.add(opening);first_draw_tick=0;
         }else paint_followup.add(duration);
         if(!capture){
-            if(missing)arm_fill();
-            else{
-                cancel_fill();
-                if(view_ready_tick){page_ready.add(ms(end-view_ready_tick));view_ready_tick=0;}
-                if(open_ready_tick){open_ready.add(ms(end-open_ready_tick));open_ready_tick=0;}
-            }
+            if(view_ready_tick){page_ready.add(ms(end-view_ready_tick));view_ready_tick=0;}
+            if(open_ready_tick){open_ready.add(ms(end-open_ready_tick));open_ready_tick=0;}
         }
     }
 }
@@ -571,7 +507,7 @@ bool set_clipboard(const wchar_t* s){
 }
 void hide_picker(bool restore){
     if(!shown)return;
-    shown=false;capture=false;cancel_fill();stop_scroll_drag();
+    shown=false;capture=false;stop_scroll_drag();
     if(view_ready_tick)++abandoned_views;view_ready_tick=open_ready_tick=0;ShowWindow(window,SW_HIDE);
     if(release_on_hide)discard_target();
     memory_after_hide=sample_memory();
@@ -634,7 +570,7 @@ void show_picker(bool from_hotkey=false){
     target=from_hotkey?GetForegroundWindow():nullptr;if(target==window)target=nullptr;
     tab=0;selected=offset=0;capture=false;wheel_remainder=0;
     changing=true;SetWindowTextW(edit,L"");changing=false;
-    place();shown=true;++opens;query(true,false);ShowWindow(window,SW_SHOWNORMAL);
+    place();shown=true;++opens;query();ShowWindow(window,SW_SHOWNORMAL);
     SetForegroundWindow(window);SetFocus(edit);InvalidateRect(window,nullptr,FALSE);
     UpdateWindow(window);
 }
@@ -695,7 +631,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 0.1.2 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 0.1.3 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -720,25 +656,32 @@ std::wstring stats(){
     out<<L"Initialization: "<<init_ms<<L" ms\r\n";
     out<<L"Opens: "<<opens<<L" | queries: "<<searches<<L" | selections: "<<inserts<<L" | clipboard copies: "<<copies
        <<L" | paste input accepted: "<<pastes<<L" | copy/input failures: "<<failures<<L" | save failures: "<<saves_failed<<L"\r\n";
-    open_latency.report(out,L"Open to first paint (may contain pending emoji)");
+    open_latency.report(out,L"Open to first paint (complete page)");
     open_ready.report(out,L"Open to first fully painted page");page_ready.report(out,L"View change to fully painted page");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
     target_creation.report(out,L"Render target creation");
     paint_first.report(out,L"First paint after opening");
     paint_followup.report(out,L"Subsequent paints");
-    paint_commands.report(out,L"Paint command generation");
+    paint_commands.report(out,L"Paint command generation (excluding atlas load)");
     paint_enddraw.report(out,L"EndDraw (driver/flush/presentation)");
     const wchar_t* labels[]={L"Paint / used",L"Paint / emoji",L"Paint / kaomoji",L"Paint / symbols",L"Paint / extra"};
     for(UINT i=0;i<5;i++)paint_by_tab[i].report(out,labels[i]);
     out<<L"Visible page cache: hits="<<page_cache_hits<<L" misses="<<page_cache_misses<<L"\r\n";
-    UINT live=0;for(const auto& slot:atlas_slots)if(slot.stamp)++live;
-    out<<L"Emoji atlas: "<<live<<L"/"<<ATLAS_CAPACITY<<L" tiles | rasterized="<<atlas_tiles
-       <<L" | hits="<<atlas_hits<<L" | pending draws="<<atlas_misses<<L" | evictions="<<atlas_evictions
-       <<L" | abandoned views="<<abandoned_views<<L"\r\n";
-    out<<L"Atlas bitmap bytes: "<<UINT64(tile_px_w)*tile_px_h*ATLAS_CAPACITY*4
-       <<L" | coloured tiles="<<atlas_coloured<<L" | empty tiles="<<atlas_empty
-       <<L" | failures="<<atlas_failures<<L" | last HRESULT=0x"<<std::hex<<uint32_t(atlas_last_error)<<std::dec<<L"\r\n";
-    atlas_creation_time.report(out,L"Atlas creation");raster_tile_time.report(out,L"Rasterize/upload one emoji");
-    raster_batch_time.report(out,L"Incremental raster batch");
+    uint32_t png_bytes=0,source_count=0;remoji_atlas_data(&png_bytes);
+    const uint8_t* sources=remoji_atlas_sources(&source_count);
+    UINT fluent=0,twemoji=0,fallback=0;
+    for(UINT i=0;i<source_count;i++){
+        if(sources[i]==1)++fluent;else if(sources[i]==2)++twemoji;else ++fallback;
+    }
+    out<<L"Embedded atlas: "<<png_bytes<<L" PNG bytes | Fluent Flat="<<fluent
+       <<L" | Twemoji="<<twemoji<<L" | missing artwork="<<fallback<<L" | indexed="<<source_count<<L"\r\n";
+    out<<L"Atlas texture: "<<atlas_width<<L"x"<<atlas_height<<L" | bitmap bytes="<<UINT64(atlas_width)*atlas_height*4
+       <<L" | loads="<<atlas_loads<<L" | failures="<<atlas_failures
+       <<L" | last HRESULT=0x"<<std::hex<<uint32_t(atlas_last_error)<<std::dec<<L"\r\n";
+    out<<L"Emoji draws: Fluent="<<fluent_draws<<L" | Twemoji="<<twemoji_draws
+       <<L" | monochrome fallback="<<mono_fallback_draws<<L" | superseded views="<<abandoned_views<<L"\r\n";
+    atlas_creation_time.report(out,L"Atlas total load");
+    atlas_decode_time.report(out,L"Atlas WIC decode/convert");
+    atlas_upload_time.report(out,L"Atlas Direct2D bitmap creation");
     search_latency.report(out,L"Search/filter");insert_latency.report(out,L"Selection/copy/dispatch");
     idle_gap.report(out,L"Hidden intervals");
     out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
@@ -752,7 +695,6 @@ void change_mode(EmojiMode mode){
     view_changed();redraw();
 }
 void menu(POINT p){
-    cancel_fill();
     HMENU m=CreatePopupMenu();if(!m)return;
     AppendMenuW(m,MF_STRING,MENU_OPEN,shown?L"Ocultar":L"Abrir REmoji");
     AppendMenuW(m,MF_STRING,MENU_STATS,L"Copiar estadísticas de rendimiento");
@@ -768,11 +710,11 @@ void menu(POINT p){
     AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,L"Abrir carpeta de configuración");
     HMENU render_menu=CreatePopupMenu();
     if(render_menu){
-        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,L"Color optimizado (caché)");
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,L"Fluent Flat (atlas integrado)");
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,L"Monocromo (comparación)");
         AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,L"Color directo (compatibilidad)");
         AppendMenuW(render_menu,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar caché y superficie gráfica");
+        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar atlas y superficie gráfica");
         AppendMenuW(render_menu,MF_STRING|(release_on_hide?MF_CHECKED:0),MENU_RELEASE_ON_HIDE,L"Liberar gráficos al ocultar (prueba)");
         AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),L"Renderizado de emojis");
     }
@@ -808,7 +750,7 @@ void menu(POINT p){
     case MENU_ATLAS:change_mode(EmojiMode::Atlas);break;
     case MENU_MONO:change_mode(EmojiMode::Monochrome);break;
     case MENU_DIRECT:change_mode(EmojiMode::Direct);break;
-    case MENU_RELEASE_GRAPHICS:discard_target();if(shown){view_changed(false);redraw();}break;
+    case MENU_RELEASE_GRAPHICS:discard_target();if(shown){view_changed();redraw();}break;
     case MENU_RELEASE_ON_HIDE:release_on_hide=!release_on_hide;if(release_on_hide&&!shown)discard_target();break;
     case MENU_QUIT:DestroyWindow(window);return;
     default:break;
@@ -847,12 +789,10 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(taskbar_created&&msg==taskbar_created){tray_added=false;if(settings.tray)set_tray(true);return 0;}
     switch(msg){
     case WM_PAINT:paint();return 0;
-    case WM_TIMER:
-        if(wp==EMOJI_FILL_TIMER){fill_visible();return 0;}break;
     case WM_ERASEBKGND:return 1;
     case WM_SIZE:if(rt){RECT r{};GetClientRect(h,&r);if(FAILED(rt->Resize(D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom)))))discard_target();}return 0;
     case WM_DPICHANGED:{
-        release_atlas();view_changed();dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
+        view_changed();dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
         SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
         if(rt)rt->SetDpi(float(dpi),float(dpi));layout_edit();redraw();return 0;}
     case WM_CTLCOLOREDIT:{
@@ -875,9 +815,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-GRID_LEFT)/cell_w());
             if(offset+n<result_count&&n<page_size()){
                 selected=offset+n;
-                snapshot_page();
-                if(use_atlas()&&n<page_count&&page_cells[n].kind==1&&atlas_lookup(page_cells[n].value)<0)redraw();
-                else select_item(false);
+                select_item(false);
             }return 0;}
         SetFocus(edit);return 0;}
     case WM_MOUSEMOVE:
@@ -885,7 +823,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONUP:
         if(scroll_dragging){stop_scroll_drag();return 0;}break;
     case WM_CAPTURECHANGED:
-        if(scroll_dragging){scroll_dragging=false;last_view_change=0;redraw();}return 0;
+        if(scroll_dragging){scroll_dragging=false;redraw();}return 0;
     case WM_CANCELMODE:
         stop_scroll_drag();return 0;
     case WM_MOUSEWHEEL:{
@@ -901,7 +839,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         else if(lp==WM_RBUTTONUP){POINT p{};GetCursorPos(&p);menu(p);}return 0;
     case WM_CLOSE:hide_picker(true);return 0;
     case WM_DESTROY:
-        cancel_fill();set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
+        set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
         PostQuitMessage(0);return 0;
     default:break;
     }

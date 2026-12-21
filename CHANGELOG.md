@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.3
+
+- Embed a build-time lossless 32-pixel emoji atlas using Fluent Flat, with
+  exact-sequence Twemoji 15.1 artwork as fallback. Keep monochrome and
+  direct system color comparison modes.
+- Replace incremental rasterization, pending cells and the 128-tile LRU
+  with direct indexed texture draws; load the full atlas once on demand.
+- Preserve the atlas during DPI changes and keep Unicode clipboard contents
+  independent of artwork. Retain graphics-release controls.
+- Report atlas coverage, compressed size, texture bytes, decode/upload time,
+  full-frame readiness and fallback draws.
+- Generate artwork on a Linux Actions job from pinned upstream revisions,
+  verify coverage and bundle the appropriate license notices.
+
 ## 0.1.2
 
 - Replace repeated color emoji drawing in WM_PAINT with a bounded 128-tile

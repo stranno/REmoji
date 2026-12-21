@@ -2,3 +2,9 @@
 *.exe
 *.pdb
 /assets/PxPlus_IBM_VGA8.ttf
+/assets/emoji-atlas.png
+/assets/emoji-atlas.map
+/assets/emoji-atlas.catalog.tsv
+/assets/FLUENT-LICENSE.txt
+/assets/TWEMOJI-LICENSE.txt
+__pycache__/

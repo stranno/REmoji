@@ -195,6 +195,19 @@ fn write_utf16(s: &str, out: *mut u16, cap: u32) -> u32 {
     if !len.is_null() { unsafe { *len = FONT.len() as u32; } }
     FONT.as_ptr()
 }
+#[no_mangle] extern "C" fn remoji_atlas_data(len: *mut u32) -> *const u8 {
+    static DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.png"));
+    if !len.is_null() { unsafe { *len = DATA.len() as u32; } }
+    DATA.as_ptr()
+}
+#[no_mangle] extern "C" fn remoji_atlas_sources(len: *mut u32) -> *const u8 {
+    static SOURCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.map"));
+    if !len.is_null() { unsafe { *len = SOURCES.len() as u32; } }
+    SOURCES.as_ptr()
+}
+#[no_mangle] extern "C" fn remoji_item_id(i: u32) -> u32 {
+    state().lock().unwrap().visible.get(i as usize).map(|&id| id as u32).unwrap_or(u32::MAX)
+}
 #[no_mangle] extern "C" fn remoji_init() { let _ = state(); }
 #[no_mangle] extern "C" fn remoji_query(tab: u32, query: *const u16, len: u32) {
     if query.is_null() || len > 1024 { return; }
@@ -242,6 +255,19 @@ mod tests {
         let entries = parse_catalog(include_str!("../data/emoji.tsv"));
         assert_eq!(entries.len(),3782);
         for v in ["🇪🇸","👩🏽‍💻","❤️","👍🏿","😂"] { assert!(entries.iter().any(|e|e.text==v),"{v}"); }
+    }
+    #[test] fn atlas_sources_match_catalog_order() {
+        let sources = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.map"));
+        if sources.is_empty() { return; }
+        let entries = parse_catalog(include_str!("../data/emoji.tsv"));
+        assert_eq!(sources.len(), entries.len());
+        let mut s = State::new(test_path());
+        for glyph in ["😂", "👩🏽‍💻", "🇪🇸", "❤️", "👍🏿"] {
+            s.query(1,glyph);
+            let id = s.visible.iter().copied().find(|&id| s.entries[id].text==glyph).unwrap();
+            assert!(id < sources.len());
+            assert_ne!(sources[id],0,"expected art for {glyph}");
+        }
     }
     #[test] fn mixed_and_search() {
         let mut s=State::new(test_path());

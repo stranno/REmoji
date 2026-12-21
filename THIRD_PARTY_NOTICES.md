@@ -17,3 +17,22 @@ The Actions build embeds the unmodified font from Enricher at a pinned
 revision and verifies its SHA-256 before building. See assets/FONT-LICENSE.txt.
 Local builds without the optional font use Consolas. The application does not
 install a system font or make network requests at runtime.
+
+
+## Embedded emoji artwork
+
+The default color renderer uses the Flat SVG artwork from Microsoft Fluent Emoji
+(MIT; Copyright (c) Microsoft Corporation):
+https://github.com/microsoft/fluentui-emoji/tree/1ffb34c752ecf5d402f04cfb4b392c77f57c54bc
+
+Exact sequences not found there may use Twemoji graphics (Twitter, Inc. and
+other contributors; CC BY 4.0):
+https://github.com/jdecked/twemoji/tree/7407fa31c51be5ab45626b8ab5554d50cc8073f6
+https://creativecommons.org/licenses/by/4.0/
+
+Both collections are rasterized and resized to 30 × 30 pixels, placed
+into a lossless transparent sprite atlas and embedded in the executable.
+The catalog-indexed source map identifies their respective contributions.
+The Actions artifact includes the upstream licenses as
+assets/FLUENT-LICENSE.txt and assets/TWEMOJI-LICENSE.txt. The embedded PNG
+also retains the Fluent MIT notice and Twemoji attribution.
