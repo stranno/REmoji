@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.6
+
+- Keep the picker visible after selection and preserve grid ordering for
+  repeated clicks; dismiss on outside activation, Escape or the shortcut.
+- Use a guarded, short focus handoff for standard automatic paste into the
+  original window, with clipboard fallback and no global hooks or idle timer.
+- Center the picker on the pointer, constrained to the monitor work area
+  and scaled to its DPI.
+- Report private resident working set when available and focus handoff
+  diagnostics, separately from private commit and input acceptance.
+
 ## 0.1.5
 
 - Retain the atlas and target while hidden; remove the two experimental
