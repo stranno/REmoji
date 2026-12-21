@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.2
+
+- Replace repeated color emoji drawing in WM_PAINT with a bounded 128-tile
+  in-memory bitmap atlas, populated from one reusable software WIC/Direct2D
+  surface. Already rasterized tiles are reused while scrolling and revisiting.
+- Defer cold glyph rasterization during scrollbar drag and short bursts of
+  navigation; fill visible misses in small, event-driven batches afterward,
+  prioritizing the selection. No fill timer remains active while hidden.
+- Keep direct-color and monochrome comparison modes, plus optional release
+  of the graphics cache on hide, for controlled memory and rendering tests.
+- Measure full-page readiness separately from the first paint, rasterization
+  cost, atlas allocation/hits/evictions, skipped views and fallback errors.
+
 ## 0.1.1
 
 - Add a native draggable scrollbar to each dictionary, with row arrows,

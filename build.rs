@@ -21,7 +21,7 @@ fn main() {
             .define("_UNICODE", None)
             .define("NOMINMAX", None)
             .compile("remoji_native");
-        for lib in ["user32", "gdi32", "shell32", "advapi32", "d2d1", "dwrite", "psapi", "ole32"] {
+        for lib in ["user32", "gdi32", "shell32", "advapi32", "d2d1", "dwrite", "psapi", "ole32", "windowscodecs"] {
             println!("cargo:rustc-link-lib={lib}");
         }
     }

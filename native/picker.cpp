@@ -8,6 +8,8 @@
 #include <psapi.h>
 #include <d2d1_1.h>
 #include <dwrite_3.h>
+#include <wincodec.h>
+#include <objbase.h>
 #include <commctrl.h>
 #include <algorithm>
 #include <array>
@@ -37,6 +39,11 @@ extern "C" {
 namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_REOPEN = WM_APP + 2;
+constexpr UINT_PTR EMOJI_FILL_TIMER=71;
+constexpr UINT ATLAS_COLS=8, ATLAS_ROWS=16, ATLAS_CAPACITY=ATLAS_COLS*ATLAS_ROWS;
+constexpr float TILE_WIDTH=56.f,TILE_HEIGHT=40.f;
+constexpr double QUIET_MS=75., BATCH_BUDGET_MS=12.;
+constexpr UINT MAX_BATCH=4;
 constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
 constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
 constexpr float WIDTH=524, HEIGHT=407, GRID_TOP=88, GRID_BOTTOM=341;
@@ -64,6 +71,21 @@ std::array<PageCell,40> page_cells{};
 UINT64 page_revision=UINT64(-1);
 UINT page_offset=0, page_count=0;
 UINT64 page_cache_hits=0, page_cache_misses=0;
+enum class EmojiMode { Atlas, Monochrome, Direct };
+EmojiMode emoji_mode=EmojiMode::Atlas;
+bool atlas_failed=false, fill_timer_armed=false, wic_com_initialized=false, release_on_hide=false;
+UINT64 view_ready_tick=0, last_view_change=0, open_ready_tick=0;
+UINT64 atlas_clock=0, atlas_hits=0, atlas_misses=0, atlas_evictions=0, atlas_tiles=0;
+UINT64 atlas_coloured=0, atlas_empty=0, atlas_failures=0, abandoned_views=0, mode_changes=0;
+HRESULT atlas_last_error=S_OK;
+struct AtlasSlot { wchar_t value[32]{}; UINT64 stamp=0; };
+std::array<AtlasSlot,ATLAS_CAPACITY> atlas_slots{};
+UINT tile_px_w=0,tile_px_h=0;
+IWICImagingFactory* wic_factory=nullptr;
+IWICBitmap* emoji_surface=nullptr;
+ID2D1RenderTarget* emoji_raster=nullptr;
+ID2D1SolidColorBrush* emoji_raster_brush=nullptr;
+ID2D1Bitmap* emoji_atlas=nullptr;
 UINT64 opens=0, searches=0, inserts=0, pastes=0, copies=0, failures=0, saves_failed=0;
 UINT64 init_tick=0, first_draw_tick=0, hide_tick=0, idle_cpu_start=0, idle_sample_ticks=0, idle_cpu_ticks=0;
 double init_ms=0;
@@ -143,6 +165,7 @@ struct Samples {
 Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_after_long_idle;
 double last_idle_ms=0;
 Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
+Samples raster_tile_time,raster_batch_time,atlas_creation_time,page_ready,open_ready;
 std::array<Samples,5> paint_by_tab;
 struct MemorySnapshot {
     bool valid=false;
@@ -193,7 +216,122 @@ bool init_drawing(){
       format(&title_font,ui_family.c_str(),17,false,coll)&&format(&emoji_font,L"Segoe UI Emoji",27,true)&&
       format(&kao_font,L"Consolas",15,true)&&format(&symbol_font,L"Segoe UI Symbol",23,true);
 }
-void discard_target(){release(brush);release(rt);}
+void cancel_fill(){
+    if(fill_timer_armed){KillTimer(window,EMOJI_FILL_TIMER);fill_timer_armed=false;}
+}
+void atlas_error(HRESULT hr);
+void arm_fill(UINT delay=10){
+    if(shown&&!capture&&!scroll_dragging&&!menu_active&&!atlas_failed&&emoji_mode==EmojiMode::Atlas&&!fill_timer_armed){
+        fill_timer_armed=SetTimer(window,EMOJI_FILL_TIMER,std::max<UINT>(10,delay),nullptr)!=0;
+        if(!fill_timer_armed){atlas_error(E_FAIL);InvalidateRect(window,nullptr,FALSE);}
+    }
+}
+void release_atlas(){
+    cancel_fill();release(emoji_atlas);release(emoji_raster_brush);
+    release(emoji_raster);release(emoji_surface);
+    for(auto& slot:atlas_slots)slot.stamp=0;
+    tile_px_w=tile_px_h=0;
+}
+void discard_target(){release_atlas();release(brush);release(rt);}
+bool use_atlas(){return emoji_mode==EmojiMode::Atlas&&!atlas_failed;}
+const wchar_t* mode_name(){
+    if(emoji_mode==EmojiMode::Direct)return L"Direct color";
+    if(emoji_mode==EmojiMode::Monochrome)return L"Monochrome";
+    return atlas_failed?L"Monochrome (atlas failed)":L"Software raster + bounded color atlas";
+}
+void atlas_error(HRESULT hr){
+    atlas_last_error=hr;++atlas_failures;atlas_failed=true;release_atlas();
+}
+bool ensure_atlas(){
+    if(emoji_atlas)return true;
+    if(!rt||!use_atlas())return false;
+    UINT64 start=tick();HRESULT hr=S_OK;
+    if(!wic_factory){
+        if(!wic_com_initialized){
+            hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+            if(SUCCEEDED(hr))wic_com_initialized=true;
+            else if(hr==RPC_E_CHANGED_MODE)hr=S_OK;
+        }
+        if(SUCCEEDED(hr))hr=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&wic_factory));
+    }
+    tile_px_w=UINT(std::max(1,px(TILE_WIDTH)));tile_px_h=UINT(std::max(1,px(TILE_HEIGHT)));
+    if(SUCCEEDED(hr))hr=wic_factory->CreateBitmap(tile_px_w,tile_px_h,GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapCacheOnLoad,&emoji_surface);
+    const auto pixel_format=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
+    auto raster_props=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,pixel_format,
+        96.f*float(tile_px_w)/TILE_WIDTH,96.f*float(tile_px_h)/TILE_HEIGHT);
+    if(SUCCEEDED(hr))hr=d2d->CreateWicBitmapRenderTarget(emoji_surface,raster_props,&emoji_raster);
+    if(SUCCEEDED(hr)){
+        emoji_raster->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        hr=emoji_raster->CreateSolidColorBrush(color(0xe9f0e9),&emoji_raster_brush);
+    }
+    const auto bitmap_props=D2D1::BitmapProperties(pixel_format,96.f,96.f);
+    if(SUCCEEDED(hr))hr=rt->CreateBitmap(D2D1::SizeU(tile_px_w*ATLAS_COLS,tile_px_h*ATLAS_ROWS),
+        nullptr,0,&bitmap_props,&emoji_atlas);
+    if(FAILED(hr)){atlas_error(hr);return false;}
+    atlas_creation_time.add(ms(tick()-start));return true;
+}
+int atlas_lookup(const wchar_t* value,bool touch=false){
+    if(!emoji_atlas)return -1;
+    for(UINT i=0;i<ATLAS_CAPACITY;i++){
+        auto& slot=atlas_slots[i];
+        if(slot.stamp&&wcscmp(slot.value,value)==0){if(touch)slot.stamp=++atlas_clock;return int(i);}
+    }
+    return -1;
+}
+UINT atlas_choose_slot(){
+    UINT oldest=0;
+    for(UINT i=0;i<ATLAS_CAPACITY;i++){
+        if(!atlas_slots[i].stamp)return i;
+        if(atlas_slots[i].stamp<atlas_slots[oldest].stamp)oldest=i;
+    }
+    return oldest;
+}
+bool rasterize_emoji(const wchar_t* value){
+    if(!use_atlas()||!ensure_atlas())return false;
+    if(atlas_lookup(value)>=0)return true;
+    const size_t len=wcslen(value);
+    if(!len||len>=std::size(atlas_slots[0].value)){atlas_error(E_INVALIDARG);return false;}
+    UINT64 start=tick();
+    const UINT slot=atlas_choose_slot();
+    emoji_raster->BeginDraw();emoji_raster->Clear(D2D1::ColorF(0.f,0.f,0.f,0.f));
+    emoji_raster->DrawText(value,UINT32(len),emoji_font,D2D1::RectF(0,0,TILE_WIDTH,TILE_HEIGHT),emoji_raster_brush,
+        static_cast<D2D1_DRAW_TEXT_OPTIONS>(D2D1_DRAW_TEXT_OPTIONS_CLIP|D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT));
+    HRESULT hr=emoji_raster->EndDraw();
+    if(FAILED(hr)){atlas_error(hr);return false;}
+    WICRect r{0,0,INT(tile_px_w),INT(tile_px_h)};IWICBitmapLock* lock=nullptr;
+    hr=emoji_surface->Lock(&r,WICBitmapLockRead,&lock);
+    UINT stride=0, size=0;BYTE* bytes=nullptr;bool nonempty=false,coloured=false;
+    if(SUCCEEDED(hr))hr=lock->GetStride(&stride);
+    if(SUCCEEDED(hr))hr=lock->GetDataPointer(&size,&bytes);
+    if(SUCCEEDED(hr)&&(!bytes||stride<tile_px_w*4||UINT64(size)<UINT64(stride)*(tile_px_h-1)+tile_px_w*4))
+        hr=E_FAIL;
+    if(SUCCEEDED(hr)){
+        // Keep this diagnostic tied to the small raster tile; no scan of the atlas.
+        for(UINT y=0;y<tile_px_h;y++)for(UINT x=0;x<tile_px_w;x++){
+            const BYTE* p=bytes+size_t(y)*stride+x*4;
+            if(p[3]){nonempty=true;if(std::max({p[0],p[1],p[2]})-std::min({p[0],p[1],p[2]})>12)coloured=true;}
+        }
+        const UINT x=(slot%ATLAS_COLS)*tile_px_w,y=(slot/ATLAS_COLS)*tile_px_h;
+        D2D1_RECT_U dst{x,y,x+tile_px_w,y+tile_px_h};
+        hr=emoji_atlas->CopyFromMemory(&dst,bytes,stride);
+    }
+    release(lock);
+    if(FAILED(hr)){atlas_error(hr);return false;}
+    if(atlas_slots[slot].stamp)++atlas_evictions;
+    wcscpy_s(atlas_slots[slot].value,value);atlas_slots[slot].stamp=++atlas_clock;
+    ++atlas_tiles;if(coloured)++atlas_coloured;if(!nonempty)++atlas_empty;
+    raster_tile_time.add(ms(tick()-start));return true;
+}
+void paint_atlas_tile(UINT slot,float x,float y,float width,float height){
+    // Atlas DPI is 96, so source rectangles are expressed in exact pixel coordinates.
+    float left=float((slot%ATLAS_COLS)*tile_px_w),top=float((slot/ATLAS_COLS)*tile_px_h);
+    D2D1_RECT_F src=D2D1::RectF(left,top,left+tile_px_w,top+tile_px_h);
+    float w=std::min(width,TILE_WIDTH),h=std::min(height,TILE_HEIGHT);
+    D2D1_RECT_F dst=D2D1::RectF(x+(width-w)*.5f,y+(height-h)*.5f,x+(width+w)*.5f,y+(height+h)*.5f);
+    rt->DrawBitmap(emoji_atlas,&dst,1.f,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,&src);
+}
 bool make_target(){
     if(rt)return true;
     RECT r{};GetClientRect(window,&r);
@@ -228,6 +366,10 @@ void ensure_visible(){
     offset=std::min(offset,max_offset);
 }
 void redraw(){if(shown)InvalidateRect(window,nullptr,FALSE);}
+void view_changed(bool debounce=true){
+    cancel_fill();if(view_ready_tick)++abandoned_views;
+    view_ready_tick=tick();last_view_change=debounce?view_ready_tick:0;
+}
 UINT total_rows(){return result_count?1+(result_count-1)/columns():0;}
 UINT max_scroll_row(){UINT total=total_rows();return total>rows()?total-rows():0;}
 struct Scrollbar {
@@ -248,14 +390,14 @@ void scroll_to_row(int64_t row){
     offset=next;
     const UINT end=std::min(result_count-1,offset+page_size()-1);
     selected=std::clamp(selected,offset,end);
-    redraw();
+    view_changed();redraw();
 }
 void scroll_rows(int delta){scroll_to_row(int64_t(offset/columns())+delta);}
 void stop_scroll_drag(){
     bool was=scroll_dragging;
     scroll_dragging=false;
     if(was&&GetCapture()==window)ReleaseCapture();
-    if(was)redraw();
+    if(was){last_view_change=0;redraw();}
 }
 void scroll_drag_to(float y){
     auto s=scrollbar();float span=s.track_height-s.thumb_height;
@@ -269,7 +411,7 @@ void scroll_press(float y){
     if(y<GRID_TOP+SCROLL_BUTTON)scroll_rows(-1);
     else if(y>=GRID_BOTTOM-SCROLL_BUTTON)scroll_rows(1);
     else if(y>=s.thumb_top&&y<s.thumb_top+s.thumb_height){
-        scroll_dragging=true;scroll_grab=y-s.thumb_top;SetCapture(window);redraw();
+        scroll_dragging=true;cancel_fill();scroll_grab=y-s.thumb_top;SetCapture(window);redraw();
     }else if(y<s.thumb_top)scroll_rows(-int(rows()));
     else scroll_rows(int(rows()));
 }
@@ -295,19 +437,42 @@ void snapshot_page(){
         cell.kind=remoji_kind(offset+n);cell.pinned=remoji_pinned(offset+n);
     }
 }
-void query(bool reset=true){
+void query(bool reset=true,bool debounce=true){
     if(scroll_dragging)stop_scroll_drag();
     wchar_t q[256]{};GetWindowTextW(edit,q,256);
     UINT64 start=tick();remoji_query(tab,q,uint32_t(wcslen(q)));
     result_count=remoji_count();++view_revision;search_latency.add(ms(tick()-start));++searches;
-    if(reset)selected=offset=0;ensure_visible();redraw();
+    if(reset)selected=offset=0;ensure_visible();view_changed(debounce);redraw();
 }
-void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query();}
+void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query(true,false);}
 void move_selection(int delta){
     if(!result_count)return;
     int64_t n=int64_t(selected)+delta;
     selected=UINT(std::clamp<int64_t>(n,0,int64_t(result_count)-1));
-    ensure_visible();redraw();
+    const UINT old_offset=offset;
+    ensure_visible();if(old_offset!=offset)view_changed();redraw();
+}
+void fill_visible(){
+    cancel_fill();
+    if(!shown||capture||scroll_dragging||menu_active||!use_atlas()||!rt)return;
+    const double quiet=last_view_change?ms(tick()-last_view_change):QUIET_MS;
+    if(quiet<QUIET_MS){arm_fill(UINT(QUIET_MS-quiet)+1);return;}
+    snapshot_page();
+    const UINT64 start=tick();
+    if(!ensure_atlas()){redraw();return;}
+    UINT produced=0;
+    // The selected cell has priority, then the remaining cells in viewport order.
+    UINT priority=(selected>=offset&&selected-offset<page_count)?selected-offset:0;
+    for(UINT n=0;n<page_count;n++){
+        const UINT i=(n==0)?priority:(n<=priority?n-1:n);
+        const auto& cell=page_cells[i];
+        if(cell.kind!=1||atlas_lookup(cell.value)>=0)continue;
+        if(!rasterize_emoji(cell.value)){redraw();return;}
+        ++produced;
+        if(produced>=MAX_BATCH||ms(tick()-start)>=BATCH_BUDGET_MS)break;
+    }
+    if(produced){raster_batch_time.add(ms(tick()-start));redraw();}
+    // The next successful paint requests another bounded batch if necessary.
 }
 void paint(){
     const UINT64 paint_start=tick();
@@ -324,8 +489,9 @@ void paint(){
     if(created)target_creation.add(ms(tick()-paint_start));
     PAINTSTRUCT p{};BeginPaint(window,&p);
     UINT64 start=tick();
+    UINT missing=0;
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 0.1.1",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 0.1.2",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -343,11 +509,23 @@ void paint(){
             UINT i=offset+n;float x=GRID_LEFT+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
             if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
             const auto& cell=page_cells[n];
-            auto* font=cell.kind==1?emoji_font:cell.kind==3?symbol_font:kao_font;
-            text(cell.value,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,cell.kind==1);
+            if(cell.kind==1&&use_atlas()){
+                int slot=atlas_lookup(cell.value,true);
+                if(slot>=0){++atlas_hits;paint_atlas_tile(UINT(slot),x+3,y+1,cell_w()-6,cell_h()-2);}
+                else{
+                    ++atlas_misses;++missing;
+                    // Do not invoke the expensive font renderer while scrolling.
+                    rect(x+cell_w()*.5f-1.5f,y+cell_h()*.5f-1.5f,3,3,0x43524f);
+                }
+            }else{
+                auto* font=cell.kind==1?emoji_font:cell.kind==3?symbol_font:kao_font;
+                text(cell.value,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,
+                    cell.kind==1&&emoji_mode==EmojiMode::Direct);
+            }
             if(cell.pinned)text(L"*",small_font,x+4,y,12,12,0xe9d783);
         }
         paint_scrollbar();
+        if(missing)text(L"Cargando...",small_font,WIDTH-200,2,94,25,0x9ba8b5);
     }
     line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
     wchar_t description[256]{}, count[64]{};
@@ -370,6 +548,14 @@ void paint(){
             paint_first.add(duration);double opening=ms(end-first_draw_tick);
             open_latency.add(opening);if(last_idle_ms>=300000)open_after_long_idle.add(opening);first_draw_tick=0;
         }else paint_followup.add(duration);
+        if(!capture){
+            if(missing)arm_fill();
+            else{
+                cancel_fill();
+                if(view_ready_tick){page_ready.add(ms(end-view_ready_tick));view_ready_tick=0;}
+                if(open_ready_tick){open_ready.add(ms(end-open_ready_tick));open_ready_tick=0;}
+            }
+        }
     }
 }
 bool set_clipboard(const wchar_t* s){
@@ -385,7 +571,9 @@ bool set_clipboard(const wchar_t* s){
 }
 void hide_picker(bool restore){
     if(!shown)return;
-    shown=false;capture=false;stop_scroll_drag();ShowWindow(window,SW_HIDE);
+    shown=false;capture=false;cancel_fill();stop_scroll_drag();
+    if(view_ready_tick)++abandoned_views;view_ready_tick=open_ready_tick=0;ShowWindow(window,SW_HIDE);
+    if(release_on_hide)discard_target();
     memory_after_hide=sample_memory();
     hide_tick=tick();idle_cpu_start=cpu_now();
     if(restore&&target&&IsWindow(target))SetForegroundWindow(target);
@@ -438,7 +626,7 @@ void place(){
 }
 void show_picker(bool from_hotkey=false){
     if(shown){hide_picker(true);return;}
-    first_draw_tick=tick();memory_before_open=sample_memory();
+    first_draw_tick=tick();open_ready_tick=first_draw_tick;memory_before_open=sample_memory();
     if(hide_tick){
         UINT64 dt=first_draw_tick-hide_tick;last_idle_ms=ms(dt);idle_gap.add(last_idle_ms);idle_sample_ticks+=dt;
         UINT64 cpu=cpu_now();if(cpu>=idle_cpu_start)idle_cpu_ticks+=cpu-idle_cpu_start;
@@ -446,7 +634,7 @@ void show_picker(bool from_hotkey=false){
     target=from_hotkey?GetForegroundWindow():nullptr;if(target==window)target=nullptr;
     tab=0;selected=offset=0;capture=false;wheel_remainder=0;
     changing=true;SetWindowTextW(edit,L"");changing=false;
-    place();shown=true;++opens;query();ShowWindow(window,SW_SHOWNORMAL);
+    place();shown=true;++opens;query(true,false);ShowWindow(window,SW_SHOWNORMAL);
     SetForegroundWindow(window);SetFocus(edit);InvalidateRect(window,nullptr,FALSE);
     UpdateWindow(window);
 }
@@ -507,11 +695,12 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 0.1.1 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 0.1.2 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
     out<<L"UI font: "<<ui_family<<L"\r\n";
+    out<<L"Emoji renderer: "<<mode_name()<<L" | mode changes: "<<mode_changes<<L"\r\n";
     out<<L"DPI: "<<dpi<<L" | entries: "<<remoji_catalog_count()<<L" | total uptime: "<<ms(tick()-init_tick)/1000<<L" s\r\n";
     PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
     if(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm))){
@@ -519,6 +708,7 @@ std::wstring stats(){
         out<<L"Working set: "<<pm.WorkingSetSize/mib<<L" MiB | peak: "<<pm.PeakWorkingSetSize/mib
            <<L" MiB | private commit: "<<pm.PrivateUsage/mib<<L" MiB\r\n";
     }
+    out<<L"Release graphics on hide: "<<(release_on_hide?L"yes":L"no")<<L"\r\n";
     out<<L"Memory report state: "<<(shown?L"visible":L"hidden")<<L"\r\n";
     print_memory(out,L"Memory after startup (hidden)",memory_startup);
     print_memory(out,L"Memory before most recent open (hidden)",memory_before_open);
@@ -530,7 +720,8 @@ std::wstring stats(){
     out<<L"Initialization: "<<init_ms<<L" ms\r\n";
     out<<L"Opens: "<<opens<<L" | queries: "<<searches<<L" | selections: "<<inserts<<L" | clipboard copies: "<<copies
        <<L" | paste input accepted: "<<pastes<<L" | copy/input failures: "<<failures<<L" | save failures: "<<saves_failed<<L"\r\n";
-    open_latency.report(out,L"Open to first successful paint");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
+    open_latency.report(out,L"Open to first paint (may contain pending emoji)");
+    open_ready.report(out,L"Open to first fully painted page");page_ready.report(out,L"View change to fully painted page");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
     target_creation.report(out,L"Render target creation");
     paint_first.report(out,L"First paint after opening");
     paint_followup.report(out,L"Subsequent paints");
@@ -539,6 +730,15 @@ std::wstring stats(){
     const wchar_t* labels[]={L"Paint / used",L"Paint / emoji",L"Paint / kaomoji",L"Paint / symbols",L"Paint / extra"};
     for(UINT i=0;i<5;i++)paint_by_tab[i].report(out,labels[i]);
     out<<L"Visible page cache: hits="<<page_cache_hits<<L" misses="<<page_cache_misses<<L"\r\n";
+    UINT live=0;for(const auto& slot:atlas_slots)if(slot.stamp)++live;
+    out<<L"Emoji atlas: "<<live<<L"/"<<ATLAS_CAPACITY<<L" tiles | rasterized="<<atlas_tiles
+       <<L" | hits="<<atlas_hits<<L" | pending draws="<<atlas_misses<<L" | evictions="<<atlas_evictions
+       <<L" | abandoned views="<<abandoned_views<<L"\r\n";
+    out<<L"Atlas bitmap bytes: "<<UINT64(tile_px_w)*tile_px_h*ATLAS_CAPACITY*4
+       <<L" | coloured tiles="<<atlas_coloured<<L" | empty tiles="<<atlas_empty
+       <<L" | failures="<<atlas_failures<<L" | last HRESULT=0x"<<std::hex<<uint32_t(atlas_last_error)<<std::dec<<L"\r\n";
+    atlas_creation_time.report(out,L"Atlas creation");raster_tile_time.report(out,L"Rasterize/upload one emoji");
+    raster_batch_time.report(out,L"Incremental raster batch");
     search_latency.report(out,L"Search/filter");insert_latency.report(out,L"Selection/copy/dispatch");
     idle_gap.report(out,L"Hidden intervals");
     out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
@@ -546,8 +746,13 @@ std::wstring stats(){
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
 }
-enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN};
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_RELEASE_GRAPHICS,MENU_RELEASE_ON_HIDE};
+void change_mode(EmojiMode mode){
+    ++mode_changes;release_atlas();emoji_mode=mode;atlas_failed=false;
+    view_changed();redraw();
+}
 void menu(POINT p){
+    cancel_fill();
     HMENU m=CreatePopupMenu();if(!m)return;
     AppendMenuW(m,MF_STRING,MENU_OPEN,shown?L"Ocultar":L"Abrir REmoji");
     AppendMenuW(m,MF_STRING,MENU_STATS,L"Copiar estadísticas de rendimiento");
@@ -561,6 +766,16 @@ void menu(POINT p){
     AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,L"Iniciar con Windows");
     AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,L"Mostrar icono de bandeja");
     AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,L"Abrir carpeta de configuración");
+    HMENU render_menu=CreatePopupMenu();
+    if(render_menu){
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,L"Color optimizado (caché)");
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,L"Monocromo (comparación)");
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,L"Color directo (compatibilidad)");
+        AppendMenuW(render_menu,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(render_menu,MF_STRING,MENU_RELEASE_GRAPHICS,L"Liberar caché y superficie gráfica");
+        AppendMenuW(render_menu,MF_STRING|(release_on_hide?MF_CHECKED:0),MENU_RELEASE_ON_HIDE,L"Liberar gráficos al ocultar (prueba)");
+        AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),L"Renderizado de emojis");
+    }
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,MENU_QUIT,L"Salir de REmoji");
     menu_active=true;SetForegroundWindow(window);
@@ -590,9 +805,15 @@ void menu(POINT p){
         wchar_t path[32768]{};remoji_settings_path(path,32768);
         std::wstring dir(path);auto slash=dir.find_last_of(L"\\/");
         if(slash!=std::wstring::npos){dir.resize(slash);CreateDirectoryW(dir.c_str(),nullptr);ShellExecuteW(window,L"open",dir.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}break;}
-    case MENU_QUIT:DestroyWindow(window);break;
+    case MENU_ATLAS:change_mode(EmojiMode::Atlas);break;
+    case MENU_MONO:change_mode(EmojiMode::Monochrome);break;
+    case MENU_DIRECT:change_mode(EmojiMode::Direct);break;
+    case MENU_RELEASE_GRAPHICS:discard_target();if(shown){view_changed(false);redraw();}break;
+    case MENU_RELEASE_ON_HIDE:release_on_hide=!release_on_hide;if(release_on_hide&&!shown)discard_target();break;
+    case MENU_QUIT:DestroyWindow(window);return;
     default:break;
     }
+    if(shown)redraw();
 }
 void pin_current(){if(result_count){if(!remoji_record(selected,true))++saves_failed;query();}}
 bool keyboard(WPARAM vk,bool system){
@@ -626,10 +847,12 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(taskbar_created&&msg==taskbar_created){tray_added=false;if(settings.tray)set_tray(true);return 0;}
     switch(msg){
     case WM_PAINT:paint();return 0;
+    case WM_TIMER:
+        if(wp==EMOJI_FILL_TIMER){fill_visible();return 0;}break;
     case WM_ERASEBKGND:return 1;
     case WM_SIZE:if(rt){RECT r{};GetClientRect(h,&r);if(FAILED(rt->Resize(D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom)))))discard_target();}return 0;
     case WM_DPICHANGED:{
-        dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
+        release_atlas();view_changed();dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
         SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
         if(rt)rt->SetDpi(float(dpi),float(dpi));layout_edit();redraw();return 0;}
     case WM_CTLCOLOREDIT:{
@@ -650,14 +873,19 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             SetFocus(edit);scroll_press(y);return 0;}
         if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=GRID_LEFT&&x<GRID_RIGHT){
             UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-GRID_LEFT)/cell_w());
-            if(offset+n<result_count&&n<page_size()){selected=offset+n;select_item(false);}return 0;}
+            if(offset+n<result_count&&n<page_size()){
+                selected=offset+n;
+                snapshot_page();
+                if(use_atlas()&&n<page_count&&page_cells[n].kind==1&&atlas_lookup(page_cells[n].value)<0)redraw();
+                else select_item(false);
+            }return 0;}
         SetFocus(edit);return 0;}
     case WM_MOUSEMOVE:
         if(scroll_dragging){scroll_drag_to(GET_Y_LPARAM(lp)/scale());return 0;}break;
     case WM_LBUTTONUP:
         if(scroll_dragging){stop_scroll_drag();return 0;}break;
     case WM_CAPTURECHANGED:
-        if(scroll_dragging){scroll_dragging=false;redraw();}return 0;
+        if(scroll_dragging){scroll_dragging=false;last_view_change=0;redraw();}return 0;
     case WM_CANCELMODE:
         stop_scroll_drag();return 0;
     case WM_MOUSEWHEEL:{
@@ -673,7 +901,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         else if(lp==WM_RBUTTONUP){POINT p{};GetCursorPos(&p);menu(p);}return 0;
     case WM_CLOSE:hide_picker(true);return 0;
     case WM_DESTROY:
-        set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
+        cancel_fill();set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
         PostQuitMessage(0);return 0;
     default:break;
     }
@@ -716,7 +944,15 @@ extern "C" int remoji_native_run(){
     init_ms=ms(tick()-init_tick);memory_startup=sample_memory();hide_tick=tick();idle_cpu_start=cpu_now();
     int argc=0;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     bool show_now=false;
-    if(argv){for(int i=1;i<argc;i++)if(wcscmp(argv[i],L"--show")==0)show_now=true;LocalFree(argv);}
+    if(argv){
+        for(int i=1;i<argc;i++){
+            if(wcscmp(argv[i],L"--show")==0)show_now=true;
+            else if(wcscmp(argv[i],L"--mono")==0)emoji_mode=EmojiMode::Monochrome;
+            else if(wcscmp(argv[i],L"--direct-color")==0)emoji_mode=EmojiMode::Direct;
+            else if(wcscmp(argv[i],L"--release-on-hide")==0)release_on_hide=true;
+        }
+        LocalFree(argv);
+    }
     if(show_now)show_picker(false);
     MSG message{};
     BOOL result;
@@ -725,11 +961,12 @@ extern "C" int remoji_native_run(){
           (message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;
         TranslateMessage(&message);DispatchMessageW(&message);
     }
-    release(brush);release(rt);release(small_font);release(regular);release(emoji_font);
+    discard_target();release(wic_factory);release(small_font);release(regular);release(emoji_font);
     release(kao_font);release(symbol_font);release(title_font);
     release(ui_collection);
     if(font_loader&&dw5)dw5->UnregisterFontFileLoader(font_loader);
     release(font_loader);release(dw5);release(dw);release(d2d);
+    if(wic_com_initialized)CoUninitialize();
     if(edit_font)DeleteObject(edit_font);if(gdi_font)RemoveFontMemResourceEx(gdi_font);if(edit_brush)DeleteObject(edit_brush);CloseHandle(singleton);
     return result<0?7:0;
 }

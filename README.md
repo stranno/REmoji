@@ -104,6 +104,36 @@ To regenerate the table with a newer version, run
 version and corresponding test count. The picker itself never downloads
 anything.
 
+## Emoji rendering
+
+Color emojis in the default mode are rendered on demand into a small
+software WIC/Direct2D surface and uploaded into a bounded 128-tile atlas
+(about 1.1 MiB of raw bitmap data at 96 DPI, not total process memory).
+The color atlas is reused until device/DPI changes or explicitly released.
+During fast scrolling, cached tiles remain visible; uncached cells show
+a loading dot and are filled after movement stops in small event-driven
+batches. This keeps incomplete frames distinct from fully rendered pages.
+A single unusually expensive glyph can still exceed the soft batch budget.
+The exact color support and runtime performance depend on the Windows
+graphics stack; on a failure the picker falls back to monochrome and
+reports the HRESULT. Direct color remains available for compatibility.
+
+The menu **Renderizado de emojis** offers color with cache, monochrome,
+direct color, and graphics release options. These are session-only
+diagnostic settings. To compare on a fresh process, exit REmoji first:
+
+```powershell
+.\remoji.exe --show
+.\remoji.exe --mono --show
+.\remoji.exe --direct-color --show
+.\remoji.exe --release-on-hide
+```
+
+The mode flags must be supplied at first launch; a second invocation
+only shows the existing process. Release-on-hide is off by default to
+preserve fast warm reopening. It releases the app's surfaces and atlas,
+not all internal Windows font/driver allocations.
+
 ## Performance / testing
 
 From the picker or tray menu choose **Copiar estadísticas de rendimiento**.
@@ -115,7 +145,10 @@ initialization, filter, paint CPU submission, selection/clipboard dispatch,
 and hotkey-to-first-successful-paint latency. Version 0.1.1 adds memory
 snapshots after startup, before opening and after hiding, target creation,
 paint commands vs EndDraw, first vs subsequent paints, paint times by tab
-and visible-page cache hits/misses. The report retains a separate stream for
+and visible-page cache hits/misses. Version 0.1.2 distinguishes first
+paint (potentially containing loading dots) from full visible-page readiness,
+one-tile rasterization/upload, incremental batches, and atlas diagnostics.
+The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling
 worker or disk performance logs.
