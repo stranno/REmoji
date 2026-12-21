@@ -61,7 +61,7 @@ ID2D1Factory* d2d=nullptr;
 IDWriteFactory* dw=nullptr;
 ID2D1HwndRenderTarget* rt=nullptr;
 ID2D1SolidColorBrush* brush=nullptr;
-IDWriteTextFormat* small=nullptr;
+IDWriteTextFormat* small_font=nullptr;
 IDWriteTextFormat* regular=nullptr;
 IDWriteTextFormat* emoji_font=nullptr;
 IDWriteTextFormat* kao_font=nullptr;
@@ -160,7 +160,7 @@ bool init_drawing(){
         reinterpret_cast<IUnknown**>(&dw))))return false;
     bool custom=load_ui_font();
     auto* coll=custom?ui_collection:nullptr;
-    return format(&small,ui_family.c_str(),12,false,coll)&&format(&regular,ui_family.c_str(),15,false,coll)&&
+    return format(&small_font,ui_family.c_str(),12,false,coll)&&format(&regular,ui_family.c_str(),15,false,coll)&&
       format(&title_font,ui_family.c_str(),17,false,coll)&&format(&emoji_font,L"Segoe UI Emoji",27,true)&&
       format(&kao_font,L"Consolas",15,true)&&format(&symbol_font,L"Segoe UI Symbol",23,true);
 }
@@ -227,7 +227,7 @@ void paint(){
     rt->BeginDraw();rt->Clear(color(0x111418));
     text(L"REMOJI / 0.1.0",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
-    if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
+    if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
     for(UINT i=0;i<5;i++){
         float x=10+i*(WIDTH-20)/5;
@@ -245,17 +245,17 @@ void paint(){
             UINT kind=remoji_kind(i);
             auto* font=kind==1?emoji_font:kind==3?symbol_font:kao_font;
             text(s,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,kind==1);
-            if(remoji_pinned(i))text(L"*",small,x+4,y,12,12,0xe9d783);
+            if(remoji_pinned(i))text(L"*",small_font,x+4,y,12,12,0xe9d783);
         }
     }
     line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
     wchar_t description[256]{}, count[64]{};
     if(result_count)remoji_item(selected,1,description,256);
     swprintf_s(count,L"%u / %u",result_count?selected+1:0,result_count);
-    text(description,small,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
-    text(count,small,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
-    text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small,12,366,WIDTH-24,18,0xa0a8ad);
-    text(L"ESC ocultar  F10 menú",small,12,384,WIDTH-24,18,0xa0a8ad);
+    text(description,small_font,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
+    text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
+    text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
+    text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
     HRESULT hr=rt->EndDraw();EndPaint(window,&p);
     if(hr==D2DERR_RECREATE_TARGET){discard_target();redraw();return;}
     if(SUCCEEDED(hr)){
@@ -574,7 +574,7 @@ extern "C" int remoji_native_run(){
           (message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;
         TranslateMessage(&message);DispatchMessageW(&message);
     }
-    release(brush);release(rt);release(small);release(regular);release(emoji_font);
+    release(brush);release(rt);release(small_font);release(regular);release(emoji_font);
     release(kao_font);release(symbol_font);release(title_font);
     release(ui_collection);
     if(font_loader&&dw5)dw5->UnregisterFontFileLoader(font_loader);
