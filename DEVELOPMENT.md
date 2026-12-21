@@ -112,15 +112,27 @@ git push origin v1.0.0
 
 The normal `REmoji-windows-x64` Actions artifact remains available.
 A version tag also produces `REmoji-release-windows-x64`, containing
-the distribution ZIP and its SHA-256 sidecar. Download that artifact from
-the successful **tag** workflow, extract the outer Actions archive, and
-attach the inner ZIP and its matching checksum to a new GitHub Release
-for the existing tag. Do not upload a naked executable without the
-notices. The ZIP puts executable and distribution documentation at its root,
-with third-party notices under the included directories.
-Use **REmoji 1.0.0** as the release title and the corresponding changelog
-entry as release notes. The workflow does not publish releases or require
-repository write permissions.
+the distribution ZIP and its SHA-256 sidecar. A separate publish job runs
+only for tag pushes after the successful Windows job. It verifies the tag
+against Cargo.toml, the SHA-256, ZIP contents and required license notices,
+and extracts the matching version's release notes from CHANGELOG.md.
+It then publishes the release with GitHub CLI using the workflow token;
+only this job has repository contents-write permission.
+
+No manual draft or artifact download is necessary. A normal branch push,
+pull request or manual workflow run does not publish a release.
+The automatic workflow accepts stable version tags such as v1.0.0.
+If a release already exists, it will not overwrite its ZIP or checksum.
+An existing draft requires review before retrying. Failed tag workflows
+may be rerun from Actions; do not move a tag for a published release.
+
+The ZIP puts the executable and documentation at its root, with third-party
+notices under the included directories. Rust licenses are collected from
+the compiler actually used, accepting both legacy LICENSE-* files and
+the newer licenses/ SPDX layout. If the installed toolchain lacks the
+complete notices, the collector downloads the exact official versioned Rust distribution,
+verifies its published SHA-256 and extracts only the notice files.
+Do not distribute a naked executable without the accompanying notices.
 
 Assets are pinned and the font hash is checked; the Rust stable toolchain,
 build dependencies and runner images may change, so the build is not

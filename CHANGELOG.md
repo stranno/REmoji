@@ -14,8 +14,10 @@ First stable release, based on the verified 0.1.7 runtime.
   attribution and include third-party artwork, font and Rust notices.
 - Streamline the README, document limitations, privacy, uninstalling,
   performance measurements and maintainers' release procedure.
-- Produce a ready-to-publish Windows x64 ZIP with SHA-256 checksum on
-  version-tag builds; keep the regular Windows Actions artifact.
+- Produce a Windows x64 ZIP with SHA-256 checksum on version-tag builds
+  and publish it automatically after successful tests, license collection
+  and archive validation, using this changelog for the release notes.
+  Keep the regular Windows Actions artifact.
 
 ## 0.1.7
 

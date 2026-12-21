@@ -66,7 +66,8 @@ Rust standard library code is linked into the executable. Rust Project
 Contributors generally license Rust under MIT or Apache-2.0; additional
 third-party components have their own notices. Release packages include
 the Rust toolchain's license files and available standard-library copyright
-report from the same toolchain used to build the executable, under
+report from the same toolchain used to build the executable (or the matching
+official versioned Rust distribution if the installation omits them), under
 release-notices/rust/. See https://rust-lang.org/policies/licenses/ and
 https://github.com/rust-lang/rust/blob/master/COPYRIGHT.
 

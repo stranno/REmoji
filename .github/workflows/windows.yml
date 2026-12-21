@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-cairosvg python3-pil
-      - name: Test atlas generator
+      - name: Test atlas generator and release tools
         run: /usr/bin/python3 -m unittest discover -s tools -p 'test_*.py'
       - name: Fetch pinned flat emoji sources
         shell: bash
@@ -82,31 +82,11 @@ jobs:
         run: cargo test
       - name: Build native release
         run: cargo build --release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Collect Rust runtime license notices
-        shell: pwsh
-        run: |
-          $doc = Join-Path ((rustc --print sysroot).Trim()) 'share/doc/rust'
-          $dest = 'release-notices/rust'
-          New-Item -ItemType Directory -Path $dest -Force | Out-Null
-          foreach ($file in @('LICENSE-MIT', 'LICENSE-APACHE')) {
-            $source = Join-Path $doc $file
-            if (!(Test-Path -LiteralPath $source)) { throw "Missing Rust license: $source" }
-            Copy-Item -LiteralPath $source -Destination $dest
-          }
-          $copyright = @('COPYRIGHT-library.html', 'COPYRIGHT.html') |
-            Where-Object { Test-Path -LiteralPath (Join-Path $doc $_) } |
-            Select-Object -First 1
-          if (!$copyright) { throw 'Rust toolchain copyright report not found' }
-          Copy-Item -LiteralPath (Join-Path $doc $copyright) -Destination $dest
-          $summary = Join-Path $doc 'COPYRIGHT'
-          if (Test-Path -LiteralPath $summary) {
-            Copy-Item -LiteralPath $summary -Destination $dest
-          }
-          $additional = Join-Path $doc 'licenses'
-          if (Test-Path -LiteralPath $additional) {
-            Copy-Item -LiteralPath $additional -Destination $dest -Recurse
-          }
-          rustc --version | Set-Content -LiteralPath "$dest/toolchain.txt" -Encoding ascii
+        run: python tools/collect_rust_notices.py
       - uses: actions/upload-artifact@v4
         with:
           name: REmoji-windows-x64
@@ -154,3 +134,43 @@ jobs:
           path: ${{ runner.temp }}/remoji-release-assets/
           if-no-files-found: error
           compression-level: 0
+
+  publish-release:
+    needs: windows-x64
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: remoji-release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: REmoji-release-windows-x64
+          path: release-assets
+      - name: Verify release archive and extract changelog notes
+        shell: bash
+        run: python3 tools/prepare_release.py "$GITHUB_REF_NAME" release-assets release-notes.md
+      - name: Publish version-tag release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          archive="release-assets/REmoji-${tag}-windows-x64.zip"
+          # Never replace the assets of a previously published version.
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$draft" == true ]]; then
+              echo "::error::Release $tag already exists as a draft. Review it before retrying."
+              exit 1
+            fi
+            echo "Release $tag is already published; leaving it unchanged."
+            exit 0
+          fi
+          gh release create "$tag" "$archive" "$archive.sha256" \
+            --verify-tag --title "REmoji ${tag#v}" --notes-file release-notes.md
