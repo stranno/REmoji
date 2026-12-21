@@ -11,6 +11,7 @@
 #include <commctrl.h>
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstdint>
 #include <cwchar>
 #include <sstream>
@@ -35,10 +36,13 @@ extern "C" {
 }
 namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
+constexpr UINT WM_REOPEN = WM_APP + 2;
 constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
 constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
 constexpr float WIDTH=524, HEIGHT=407, GRID_TOP=88, GRID_BOTTOM=341;
 constexpr float TAB_TOP=55, TAB_BOTTOM=85;
+constexpr float GRID_LEFT=10, GRID_RIGHT=WIDTH-32;
+constexpr float SCROLL_X=WIDTH-28, SCROLL_WIDTH=18, SCROLL_BUTTON=18;
 constexpr wchar_t CLASS_NAME[]=L"REmoji.Native.1";
 constexpr wchar_t RUN_NAME[]=L"REmoji";
 constexpr wchar_t RUN_PATH[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -50,7 +54,16 @@ Settings settings{};
 bool shown=false, menu_active=false, capture=false, tray_added=false, changing=false;
 bool custom_registered=false, dot_registered=false, emoji_registered=false;
 UINT tab=0, selected=0, offset=0, dpi=96;
-UINT result_count=0;
+UINT result_count=0, edit_dpi=0;
+bool scroll_dragging=false;
+float scroll_grab=0;
+int wheel_remainder=0;
+UINT64 view_revision=0;
+struct PageCell { wchar_t value[256]{}; UINT kind=0; bool pinned=false; };
+std::array<PageCell,40> page_cells{};
+UINT64 page_revision=UINT64(-1);
+UINT page_offset=0, page_count=0;
+UINT64 page_cache_hits=0, page_cache_misses=0;
 UINT64 opens=0, searches=0, inserts=0, pastes=0, copies=0, failures=0, saves_failed=0;
 UINT64 init_tick=0, first_draw_tick=0, hide_tick=0, idle_cpu_start=0, idle_sample_ticks=0, idle_cpu_ticks=0;
 double init_ms=0;
@@ -129,6 +142,22 @@ struct Samples {
 };
 Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_after_long_idle;
 double last_idle_ms=0;
+Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
+std::array<Samples,5> paint_by_tab;
+struct MemorySnapshot {
+    bool valid=false;
+    double working=0, private_commit=0;
+};
+MemorySnapshot memory_startup, memory_before_open, memory_after_hide;
+MemorySnapshot sample_memory(){
+    PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
+    if(!GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm)))return {};
+    constexpr double mib=1024.*1024.;
+    return {true,pm.WorkingSetSize/mib,pm.PrivateUsage/mib};
+}
+void print_memory(std::wostringstream& out,const wchar_t* name,const MemorySnapshot& value){
+    if(value.valid)out<<name<<L": WS "<<value.working<<L" MiB | private "<<value.private_commit<<L" MiB\r\n";
+}
 float scale(){return float(dpi)/96.f;}
 int px(float x){return int(x*scale()+0.5f);}
 D2D1_COLOR_F color(uint32_t hex) {return D2D1::ColorF(hex);}
@@ -176,17 +205,17 @@ bool make_target(){
     return true;
 }
 void layout_edit(){
-    if(!edit)return;
+    if(!edit||(edit_font&&edit_dpi==dpi))return;
     MoveWindow(edit,px(14),px(30),px(WIDTH-28),px(24),TRUE);
     HFONT f=CreateFontW(-px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH,gdi_font?ui_family.c_str():L"Consolas");
     if(f){SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(f),TRUE);
-        if(edit_font)DeleteObject(edit_font);edit_font=f;}
+        if(edit_font)DeleteObject(edit_font);edit_font=f;edit_dpi=dpi;}
 }
 UINT columns(){return tab==1||tab==3?8:tab==2||tab==4?2:4;}
 UINT rows(){return tab==1||tab==3?5:6;}
 UINT page_size(){return columns()*rows();}
-float cell_w(){return (WIDTH-20.f)/columns();}
+float cell_w(){return (GRID_RIGHT-GRID_LEFT)/columns();}
 float cell_h(){return (GRID_BOTTOM-GRID_TOP)/rows();}
 void ensure_visible(){
     if(!result_count){selected=offset=0;return;}
@@ -199,13 +228,81 @@ void ensure_visible(){
     offset=std::min(offset,max_offset);
 }
 void redraw(){if(shown)InvalidateRect(window,nullptr,FALSE);}
+UINT total_rows(){return result_count?1+(result_count-1)/columns():0;}
+UINT max_scroll_row(){UINT total=total_rows();return total>rows()?total-rows():0;}
+struct Scrollbar {
+    float track_top, track_height, thumb_top, thumb_height;
+    UINT max_row;
+};
+Scrollbar scrollbar(){
+    constexpr float track_top=GRID_TOP+SCROLL_BUTTON, track_height=GRID_BOTTOM-GRID_TOP-2*SCROLL_BUTTON;
+    UINT maximum=max_scroll_row(), total=total_rows();
+    float thumb_height=maximum?std::clamp(track_height*float(rows())/float(total),20.f,track_height):track_height;
+    float thumb_top=track_top+(maximum?(track_height-thumb_height)*float(offset/columns())/float(maximum):0.f);
+    return {track_top,track_height,thumb_top,thumb_height,maximum};
+}
+void scroll_to_row(int64_t row){
+    if(!result_count)return;
+    const UINT next=UINT(std::clamp<int64_t>(row,0,max_scroll_row()))*columns();
+    if(next==offset)return;
+    offset=next;
+    const UINT end=std::min(result_count-1,offset+page_size()-1);
+    selected=std::clamp(selected,offset,end);
+    redraw();
+}
+void scroll_rows(int delta){scroll_to_row(int64_t(offset/columns())+delta);}
+void stop_scroll_drag(){
+    bool was=scroll_dragging;
+    scroll_dragging=false;
+    if(was&&GetCapture()==window)ReleaseCapture();
+    if(was)redraw();
+}
+void scroll_drag_to(float y){
+    auto s=scrollbar();float span=s.track_height-s.thumb_height;
+    if(!s.max_row||span<=0)return;
+    float pos=std::clamp((y-scroll_grab-s.track_top)/span,0.f,1.f);
+    scroll_to_row(int64_t(pos*float(s.max_row)+.5f));
+}
+void scroll_press(float y){
+    auto s=scrollbar();
+    if(!s.max_row)return;
+    if(y<GRID_TOP+SCROLL_BUTTON)scroll_rows(-1);
+    else if(y>=GRID_BOTTOM-SCROLL_BUTTON)scroll_rows(1);
+    else if(y>=s.thumb_top&&y<s.thumb_top+s.thumb_height){
+        scroll_dragging=true;scroll_grab=y-s.thumb_top;SetCapture(window);redraw();
+    }else if(y<s.thumb_top)scroll_rows(-int(rows()));
+    else scroll_rows(int(rows()));
+}
+void paint_scrollbar(){
+    auto s=scrollbar();
+    rect(SCROLL_X,GRID_TOP,SCROLL_WIDTH,GRID_BOTTOM-GRID_TOP,0x1b2628);
+    rect(SCROLL_X+1,s.track_top,SCROLL_WIDTH-2,s.track_height,0x182122);
+    uint32_t accent=s.max_row?0x9fe0c0:0x43524f;
+    float center=SCROLL_X+SCROLL_WIDTH/2;
+    line(center-4,GRID_TOP+11,center,GRID_TOP+7,accent);
+    line(center,GRID_TOP+7,center+4,GRID_TOP+11,accent);
+    line(center-4,GRID_BOTTOM-11,center,GRID_BOTTOM-7,accent);
+    line(center,GRID_BOTTOM-7,center+4,GRID_BOTTOM-11,accent);
+    rect(SCROLL_X+2,s.thumb_top,SCROLL_WIDTH-4,s.thumb_height,scroll_dragging?0x9fe0c0:s.max_row?0x507e70:0x34433f);
+}
+void snapshot_page(){
+    if(page_revision==view_revision&&page_offset==offset){++page_cache_hits;return;}
+    ++page_cache_misses;page_revision=view_revision;page_offset=offset;
+    page_count=std::min<UINT>(page_size(),result_count>offset?result_count-offset:0);
+    for(UINT n=0;n<page_count;n++){
+        auto& cell=page_cells[n];cell.value[0]=0;
+        remoji_item(offset+n,0,cell.value,UINT(std::size(cell.value)));
+        cell.kind=remoji_kind(offset+n);cell.pinned=remoji_pinned(offset+n);
+    }
+}
 void query(bool reset=true){
+    if(scroll_dragging)stop_scroll_drag();
     wchar_t q[256]{};GetWindowTextW(edit,q,256);
     UINT64 start=tick();remoji_query(tab,q,uint32_t(wcslen(q)));
-    result_count=remoji_count();search_latency.add(ms(tick()-start));++searches;
+    result_count=remoji_count();++view_revision;search_latency.add(ms(tick()-start));++searches;
     if(reset)selected=offset=0;ensure_visible();redraw();
 }
-void set_tab(UINT value){tab=value%5;selected=offset=0;query();}
+void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query();}
 void move_selection(int delta){
     if(!result_count)return;
     int64_t n=int64_t(selected)+delta;
@@ -213,6 +310,8 @@ void move_selection(int delta){
     ensure_visible();redraw();
 }
 void paint(){
+    const UINT64 paint_start=tick();
+    const bool created=!rt;
     if(!make_target()){
         // Device/driver failure is visible, rather than a silently blank picker.
         PAINTSTRUCT p{};HDC dc=BeginPaint(window,&p);
@@ -222,10 +321,11 @@ void paint(){
         EndPaint(window,&p);
         return;
     }
+    if(created)target_creation.add(ms(tick()-paint_start));
     PAINTSTRUCT p{};BeginPaint(window,&p);
     UINT64 start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 0.1.0",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 0.1.1",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -237,16 +337,17 @@ void paint(){
     line(10,TAB_BOTTOM,WIDTH-10,TAB_BOTTOM,0x456259);
     if(!capture){
         if(!result_count)text(L"No hay resultados.",regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
-        const UINT cols=columns(), page=page_size();
-        for(UINT n=0;n<page && offset+n<result_count;n++){
-            UINT i=offset+n;float x=10+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
+        snapshot_page();
+        const UINT cols=columns();
+        for(UINT n=0;n<page_count;n++){
+            UINT i=offset+n;float x=GRID_LEFT+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
             if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
-            wchar_t s[256]{};remoji_item(i,0,s,256);
-            UINT kind=remoji_kind(i);
-            auto* font=kind==1?emoji_font:kind==3?symbol_font:kao_font;
-            text(s,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,kind==1);
-            if(remoji_pinned(i))text(L"*",small_font,x+4,y,12,12,0xe9d783);
+            const auto& cell=page_cells[n];
+            auto* font=cell.kind==1?emoji_font:cell.kind==3?symbol_font:kao_font;
+            text(cell.value,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,cell.kind==1);
+            if(cell.pinned)text(L"*",small_font,x+4,y,12,12,0xe9d783);
         }
+        paint_scrollbar();
     }
     line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
     wchar_t description[256]{}, count[64]{};
@@ -256,11 +357,19 @@ void paint(){
     text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
     text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
     text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
-    HRESULT hr=rt->EndDraw();EndPaint(window,&p);
+    const UINT64 enddraw_start=tick();
+    HRESULT hr=rt->EndDraw();const UINT64 enddraw_end=tick();EndPaint(window,&p);
     if(hr==D2DERR_RECREATE_TARGET){discard_target();redraw();return;}
     if(SUCCEEDED(hr)){
-        UINT64 end=tick();paint_latency.add(ms(end-start));
-        if(first_draw_tick){double duration=ms(end-first_draw_tick);open_latency.add(duration);if(last_idle_ms>=300000)open_after_long_idle.add(duration);first_draw_tick=0;}
+        UINT64 end=tick();double duration=ms(end-start);
+        paint_latency.add(duration);
+        paint_commands.add(ms(enddraw_start-start));
+        paint_enddraw.add(ms(enddraw_end-enddraw_start));
+        paint_by_tab[tab].add(duration);
+        if(first_draw_tick){
+            paint_first.add(duration);double opening=ms(end-first_draw_tick);
+            open_latency.add(opening);if(last_idle_ms>=300000)open_after_long_idle.add(opening);first_draw_tick=0;
+        }else paint_followup.add(duration);
     }
 }
 bool set_clipboard(const wchar_t* s){
@@ -276,7 +385,8 @@ bool set_clipboard(const wchar_t* s){
 }
 void hide_picker(bool restore){
     if(!shown)return;
-    shown=false;capture=false;ShowWindow(window,SW_HIDE);
+    shown=false;capture=false;stop_scroll_drag();ShowWindow(window,SW_HIDE);
+    memory_after_hide=sample_memory();
     hide_tick=tick();idle_cpu_start=cpu_now();
     if(restore&&target&&IsWindow(target))SetForegroundWindow(target);
 }
@@ -328,13 +438,13 @@ void place(){
 }
 void show_picker(bool from_hotkey=false){
     if(shown){hide_picker(true);return;}
-    first_draw_tick=tick();
+    first_draw_tick=tick();memory_before_open=sample_memory();
     if(hide_tick){
         UINT64 dt=first_draw_tick-hide_tick;last_idle_ms=ms(dt);idle_gap.add(last_idle_ms);idle_sample_ticks+=dt;
         UINT64 cpu=cpu_now();if(cpu>=idle_cpu_start)idle_cpu_ticks+=cpu-idle_cpu_start;
     }
     target=from_hotkey?GetForegroundWindow():nullptr;if(target==window)target=nullptr;
-    tab=0;selected=offset=0;capture=false;
+    tab=0;selected=offset=0;capture=false;wheel_remainder=0;
     changing=true;SetWindowTextW(edit,L"");changing=false;
     place();shown=true;++opens;query();ShowWindow(window,SW_SHOWNORMAL);
     SetForegroundWindow(window);SetFocus(edit);InvalidateRect(window,nullptr,FALSE);
@@ -397,7 +507,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 0.1.0 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 0.1.1 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -409,6 +519,10 @@ std::wstring stats(){
         out<<L"Working set: "<<pm.WorkingSetSize/mib<<L" MiB | peak: "<<pm.PeakWorkingSetSize/mib
            <<L" MiB | private commit: "<<pm.PrivateUsage/mib<<L" MiB\r\n";
     }
+    out<<L"Memory report state: "<<(shown?L"visible":L"hidden")<<L"\r\n";
+    print_memory(out,L"Memory after startup (hidden)",memory_startup);
+    print_memory(out,L"Memory before most recent open (hidden)",memory_before_open);
+    print_memory(out,L"Memory immediately after last hide",memory_after_hide);
     double elapsed=ms(tick()-init_tick);
     if(elapsed>0)out<<L"Process CPU (lifetime, one core=100%): "<<double(cpu_now())/10000.0/elapsed*100<<L"%\r\n";
     if(idle_sample_ticks)out<<L"CPU during completed hidden intervals: "<<double(idle_cpu_ticks)/10000.0/ms(idle_sample_ticks)*100<<L"%\r\n";
@@ -416,7 +530,15 @@ std::wstring stats(){
     out<<L"Initialization: "<<init_ms<<L" ms\r\n";
     out<<L"Opens: "<<opens<<L" | queries: "<<searches<<L" | selections: "<<inserts<<L" | clipboard copies: "<<copies
        <<L" | paste input accepted: "<<pastes<<L" | copy/input failures: "<<failures<<L" | save failures: "<<saves_failed<<L"\r\n";
-    open_latency.report(out,L"Open to first successful paint");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint (CPU submission)");
+    open_latency.report(out,L"Open to first successful paint");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
+    target_creation.report(out,L"Render target creation");
+    paint_first.report(out,L"First paint after opening");
+    paint_followup.report(out,L"Subsequent paints");
+    paint_commands.report(out,L"Paint command generation");
+    paint_enddraw.report(out,L"EndDraw (driver/flush/presentation)");
+    const wchar_t* labels[]={L"Paint / used",L"Paint / emoji",L"Paint / kaomoji",L"Paint / symbols",L"Paint / extra"};
+    for(UINT i=0;i<5;i++)paint_by_tab[i].report(out,labels[i]);
+    out<<L"Visible page cache: hits="<<page_cache_hits<<L" misses="<<page_cache_misses<<L"\r\n";
     search_latency.report(out,L"Search/filter");insert_latency.report(out,L"Selection/copy/dispatch");
     idle_gap.report(out,L"Hidden intervals");
     out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
@@ -433,6 +555,8 @@ void menu(POINT p){
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
     auto key=L"Cambiar atajo ("+hotkey_label()+L")";
     AppendMenuW(m,MF_STRING,MENU_HOTKEY,key.c_str());
+    if(!emoji_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Tecla Emoji: reservada o en uso por Windows");
+    if(!dot_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Win + . : reservado o en uso por Windows");
     AppendMenuW(m,MF_STRING|(settings.paste?MF_CHECKED:0),MENU_PASTE,L"Pegar automáticamente al seleccionar");
     AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,L"Iniciar con Windows");
     AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,L"Mostrar icono de bandeja");
@@ -513,18 +637,36 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         return reinterpret_cast<LRESULT>(edit_brush);}
     case WM_COMMAND:if(reinterpret_cast<HWND>(lp)==edit&&HIWORD(wp)==EN_CHANGE&&!changing&&shown&&!capture)query();return 0;
     case WM_HOTKEY:show_picker(true);return 0;
+    case WM_REOPEN:
+        if(!shown)show_picker(false);
+        else{SetForegroundWindow(window);SetFocus(edit);}
+        return 0;
     case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&shown&&!menu_active&&!capture)hide_picker(false);return 0;
     case WM_LBUTTONDOWN:{
         float x=GET_X_LPARAM(lp)/scale(),y=GET_Y_LPARAM(lp)/scale();
         if(y<29&&x>WIDTH-100){POINT p{};GetCursorPos(&p);menu(p);return 0;}
         if(y>=TAB_TOP&&y<TAB_BOTTOM&&x>=10&&x<WIDTH-10){set_tab(UINT((x-10)/((WIDTH-20)/5)));SetFocus(edit);return 0;}
-        if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=10&&x<WIDTH-10){
-            UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-10)/cell_w());
+        if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=SCROLL_X&&x<SCROLL_X+SCROLL_WIDTH){
+            SetFocus(edit);scroll_press(y);return 0;}
+        if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=GRID_LEFT&&x<GRID_RIGHT){
+            UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-GRID_LEFT)/cell_w());
             if(offset+n<result_count&&n<page_size()){selected=offset+n;select_item(false);}return 0;}
         SetFocus(edit);return 0;}
+    case WM_MOUSEMOVE:
+        if(scroll_dragging){scroll_drag_to(GET_Y_LPARAM(lp)/scale());return 0;}break;
+    case WM_LBUTTONUP:
+        if(scroll_dragging){stop_scroll_drag();return 0;}break;
+    case WM_CAPTURECHANGED:
+        if(scroll_dragging){scroll_dragging=false;redraw();}return 0;
+    case WM_CANCELMODE:
+        stop_scroll_drag();return 0;
     case WM_MOUSEWHEEL:{
-        int notches=GET_WHEEL_DELTA_WPARAM(wp)/WHEEL_DELTA;
-        if(notches)move_selection(-notches*int(columns())*2);return 0;}
+        if(!capture){
+            wheel_remainder+=GET_WHEEL_DELTA_WPARAM(wp);
+            int notches=wheel_remainder/WHEEL_DELTA;
+            wheel_remainder%=WHEEL_DELTA;
+            if(notches)scroll_rows(-notches*2);
+        }return 0;}
     case WM_CONTEXTMENU:{POINT p{};GetCursorPos(&p);menu(p);return 0;}
     case WM_TRAY:
         if(lp==WM_LBUTTONUP){show_picker();}
@@ -533,8 +675,9 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_DESTROY:
         set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
         PostQuitMessage(0);return 0;
-    default:return DefWindowProcW(h,msg,wp,lp);
+    default:break;
     }
+    return DefWindowProcW(h,msg,wp,lp);
 }
 } // namespace
 extern "C" int remoji_native_run(){
@@ -542,7 +685,11 @@ extern "C" int remoji_native_run(){
     // Single instance per interactive session. No background service.
     HANDLE singleton=CreateMutexW(nullptr,FALSE,L"Local\\REmoji.Native.SingleInstance");
     if(!singleton)return 1;
-    if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(singleton);return 0;}
+    if(GetLastError()==ERROR_ALREADY_EXISTS){
+        HWND existing=FindWindowW(CLASS_NAME,nullptr);
+        if(existing)PostMessageW(existing,WM_REOPEN,0,0);
+        CloseHandle(singleton);return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();
     if(!init_drawing()){MessageBoxW(nullptr,L"Direct2D / DirectWrite initialization failed.",L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
@@ -566,7 +713,11 @@ extern "C" int remoji_native_run(){
     if(!tray_added&&!custom_registered&&!dot_registered&&!emoji_registered){
         MessageBoxW(window,L"No hay atajos ni bandeja disponibles.",L"REmoji",MB_OK|MB_ICONERROR);DestroyWindow(window);CloseHandle(singleton);return 6;
     }
-    init_ms=ms(tick()-init_tick);hide_tick=tick();idle_cpu_start=cpu_now();
+    init_ms=ms(tick()-init_tick);memory_startup=sample_memory();hide_tick=tick();idle_cpu_start=cpu_now();
+    int argc=0;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    bool show_now=false;
+    if(argv){for(int i=1;i<argc;i++)if(wcscmp(argv[i],L"--show")==0)show_now=true;LocalFree(argv);}
+    if(show_now)show_picker(false);
     MSG message{};
     BOOL result;
     while((result=GetMessageW(&message,nullptr,0,0))>0){

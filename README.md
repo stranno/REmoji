@@ -12,7 +12,12 @@ The default fallback shortcut is **Ctrl+Shift+F11** (if unavailable, REmoji
 tries several alternative function keys). REmoji also attempts to register
 Win+. and Ctrl+Shift+Alt+Win+Space with Windows. If the OS owns them,
 they continue to launch the system picker. A configurable shortcut remains
-available; REmoji does not install a global keyboard hook.
+available; REmoji does not install a global keyboard hook. The menu shows
+when either system shortcut is unavailable. If a keyboard's supported
+remapping utility can launch an application, assign `remoji.exe --show`.
+The argument opens the picker on first launch, and a second invocation
+opens the existing instance. Entries selected after this kind of launch
+are copied without automatic paste.
 
 Open the menu from the tray or via the picker. It contains the shortcut
 capture control, clipboard-only setting, start-with-Windows, tray visibility,
@@ -31,6 +36,10 @@ performance report and explicit Exit command.
 | F2 | Pin / unpin |
 | F10 | Open menu |
 | Escape | Hide picker |
+
+Each tab has a draggable scrollbar with row arrows and page clicks.
+The mouse wheel, including small accumulated wheel deltas, and keyboard
+navigation work alongside the scrollbar.
 
 The first tab blends frequently used, recently used and pinned items.
 Search from that tab spans all dictionaries; other tabs restrict results
@@ -103,7 +112,10 @@ Paste the report into an issue or chat. Metrics are bounded fixed-size rings
 P50/P95 are recent-sample percentiles. The report includes process working
 set/peak, private commit, lifetime and completed-hidden-interval CPU,
 initialization, filter, paint CPU submission, selection/clipboard dispatch,
-and hotkey-to-first-successful-paint latency, including a separate stream for
+and hotkey-to-first-successful-paint latency. Version 0.1.1 adds memory
+snapshots after startup, before opening and after hiding, target creation,
+paint commands vs EndDraw, first vs subsequent paints, paint times by tab
+and visible-page cache hits/misses. The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling
 worker or disk performance logs.
