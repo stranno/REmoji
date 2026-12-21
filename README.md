@@ -1,211 +1,172 @@
 # REmoji
 
-A keyboard-first, offline Windows emoji, kaomoji and symbol picker. A compact
-terminal-inspired interface, native Win32 window, Direct2D/DirectWrite
-rendering and Rust catalog, history and search. No browser engine, .NET
-runtime or background service.
+A lightweight, offline emoji, kaomoji and symbol picker for Windows 11,
+with a retro terminal interface and a native Win32 / Direct2D / DirectWrite
+frontend backed by Rust. No browser engine, .NET runtime, account, installer
+or background service.
 
-## Getting started
+## Features
 
-On Windows 11 x64, run `remoji.exe`. The app starts in the notification area.
-The default fallback shortcut is **Ctrl+Shift+F11** (if unavailable, REmoji
-tries several alternative function keys). REmoji also attempts to register
-Win+. and Ctrl+Shift+Alt+Win+Space with Windows. If the OS owns them,
-they continue to launch the system picker. A configurable shortcut remains
-available; REmoji does not install a global keyboard hook. The menu shows
-when either system shortcut is unavailable. If a keyboard's supported
-remapping utility can launch an application, assign `remoji.exe --show`.
-The argument opens the picker on first launch, and a second invocation
-opens the existing instance. Entries selected after this kind of launch
-are copied without automatic paste.
+- **4,134 built-in entries:** the 3,782 fully qualified Emoji 15.1
+  sequences and standalone components, plus 352 kaomoji, ASCII emoticons
+  and symbols. Add custom text snippets locally.
+- Embedded Fluent Emoji Flat and Twemoji artwork; Unicode text is pasted,
+  not an image.
+- Ranked frequently used, recent and pinned items in the default tab.
+- Fast search with English names and selected Spanish keywords, keyboard
+  navigation and scrollbars.
+- Configurable global shortcut, cursor-centered placement, optional
+  notification-area icon and opt-in start with Windows.
 
-Open the menu from the tray or via the picker. It contains the shortcut
-capture control, clipboard-only setting, start-with-Windows, tray visibility,
-performance report and explicit Exit command.
+## Download and run
+
+Download the Windows x64 ZIP from this repository's GitHub Releases page.
+Extract the complete archive to a directory of your choice and run
+`remoji.exe`. No elevation or separate runtime installation is needed.
+The program runs in the notification area.
+
+The official release ZIP is accompanied by a SHA-256 checksum. To compare it
+with the downloaded file (PowerShell 5.1 or later):
+
+```powershell
+Get-FileHash .\REmoji-v1.0.0-windows-x64.zip -Algorithm SHA256
+```
+
+Compare the hash against the accompanying `.zip.sha256` file. This checks
+integrity, not publisher identity. Current builds are not Authenticode
+signed, and Windows SmartScreen may show a reputation warning. Obtain the
+ZIP and checksum from the official release, verify them and do not disable
+Windows security controls. Keep the included licenses and notices with any
+redistribution.
+
+To update, disable start with Windows first if you intend to change the
+executable's path, select **Salir de REmoji**, replace the extracted files
+and restart. Re-enable autostart if desired. Your settings are retained.
 
 ## Controls
 
-| Key | Action |
+| Key / action | Result |
 | --- | --- |
-| Registered global shortcut | Open or hide |
+| Ctrl+Shift+F11 (default fallback) | Open or hide |
 | Type | Search immediately |
 | Tab / Shift+Tab | Next / previous tab |
 | Arrow keys / Page Up / Page Down | Navigate the grid |
-| Enter / click | Select, hide and paste if possible |
+| Mouse wheel / scrollbar | Scroll |
+| Enter / click | Copy, hide and automatically paste if available |
 | Ctrl+Enter | Copy only and hide |
 | F2 | Pin / unpin |
-| F10 | Open menu |
+| F10 / MENU | Open settings menu |
 | Escape / click outside | Hide picker |
 
-Each tab has a draggable scrollbar with row arrows and page clicks.
-The mouse wheel, including small accumulated wheel deltas, and keyboard
-navigation work alongside the scrollbar.
+If the default shortcut is taken, REmoji attempts alternative function
+keys. Change the active shortcut from the menu. REmoji also attempts to
+register Win+. and Ctrl+Shift+Alt+Win+Space, but Windows reserves these
+combinations on many systems. This is not a guaranteed replacement for
+the Windows emoji key; the app does not intercept global keystrokes.
 
-The first tab blends frequently used, recently used and pinned items.
-Search from that tab spans all dictionaries; other tabs restrict results
-to their dictionary. The catalog includes all 3,782 fully qualified Emoji
-15.1 entries and standalone components, including flags and sequences,
-plus a curated kaomoji/ASCII/symbol catalog. English names and a starter
-set of Spanish search aliases are included; Spanish aliases are not yet
-a complete CLDR translation. The picker displays embedded artwork where available. The receiving
-application and its font still determine how pasted Unicode is displayed.
+Launching `remoji.exe --show` opens the picker. Launching another instance
+brings up the running picker. These entry points and the tray open are
+clipboard-only; automatic paste requires opening with a registered hotkey.
 
 The picker opens centered on the current pointer, constrained to that
-monitor's work area at its current DPI.
+monitor's work area at its DPI. The USADOS tab blends frequent, recent and
+pinned items; searching from it spans all dictionaries. The other tabs
+limit results to their own dictionary.
 
-Selection copies the complete Unicode string to the clipboard and hides
-the picker. If the picker
-was opened with a hotkey, the original window regains focus and automatic
-paste is enabled, REmoji attempts a standard paste. Copy remains available if
-foreground restoration or input delivery fails. When opened from the tray,
-it copies without automatic paste. **Selection replaces the clipboard**;
-restoring arbitrary clipboard formats is not part of v0.1.0.
-Elevated windows and apps that do not accept paste may require manual paste.
+## Clipboard and compatibility
 
-## Configuration
+**Each selection replaces the current clipboard contents.** REmoji does
+not save or restore the previous clipboard. Automatic paste is optional:
+it attempts Ctrl+V only after an explicit selection and only when the
+original hotkey target is the foreground window. Windows may block
+activation or input into elevated applications; manual paste remains
+available. No global keyboard hook, input injection loop or timer keeps
+the picker open after selection.
 
-One persistent local file is used: `%APPDATA%\REmoji\settings.tsv`.
-A temporary file is used only while atomically saving changes. No
-persistent cache, search log or telemetry. To add a custom dictionary
-entry, exit the application, add a TSV line in that file and reopen:
+The catalog stores Unicode sequences, so the receiving application's
+font and Unicode support determine what is ultimately displayed. This
+version targets Emoji 15.1, not newer Unicode releases. Its Spanish search
+aliases are partial, not a complete CLDR translation; UI labels are
+currently Spanish. Very high DPI may soften the raster artwork. Color and
+monochrome system-font fallback modes are available from the menu.
+
+Windows 11 x64 is the tested target. Windows 10, ARM64 and other platforms
+are not certified; no claim of compatibility with every application or
+accessibility configuration is made. REmoji is an independent project,
+not affiliated with or endorsed by Microsoft, Unicode or Twitter/X.
+
+## Settings and privacy
+
+No account, network access, runtime downloads, telemetry or search logs.
+REmoji stores preferences, custom entries, pinned items, selection counts
+and last-used timestamps in:
+
+```text
+%APPDATA%\REmoji\settings.tsv
+```
+
+Usage keys are hex-encoded text, not encrypted. A temporary file is used
+only when saving. Clipboard data may be retained or synchronized by Windows
+clipboard history or other applications independently of REmoji.
+
+For custom text, exit REmoji first and add a UTF-8 TSV line:
 
 ```text
 custom<TAB>my text<TAB>name / search keywords
 ```
 
-Replace each literal <TAB> above with a real tab. The entry appears in
-EXTRA and global search. Do not edit the file while the application
-is running. Start with Windows is off by default and uses the ordinary
-per-user Windows Run entry when explicitly enabled. The tray icon can
-be hidden while a global shortcut is available; Exit is still available
-from the picker menu. Use Exit rather than terminating the process.
+Replace each literal `<TAB>` with a real tab. The entry appears in EXTRA and
+global search. Use single-line text without tabs. Do not edit the file
+while REmoji is running.
 
-## Build
+Start with Windows is off by default. When enabled, REmoji sets the
+per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry named
+`REmoji`. Disable **Iniciar con Windows** and exit before uninstalling.
+Delete the extracted directory; optionally delete the settings directory
+above to remove your history and preferences. There is no service or
+driver to uninstall. If the tray icon is hidden, the shortcut still
+opens the menu and allows you to exit.
 
-- Windows 11 x64 / Windows SDK and Visual Studio C++ Build Tools
-- Stable Rust (MSVC target)
-- GitHub Actions provides a Windows x64 artifact on every main/master push,
-  tag or manual run.
+## Performance
 
-```powershell
-cargo test
-cargo build --release
-```
+Representative Windows 11 x64 results from the tested 0.1.7 build
+(Ryzen 5 5500U, 12 logical processors, integrated Radeon graphics, 96 DPI;
+same runtime implementation as 1.0.0):
 
-Output: `target/release/remoji.exe`.
+| Metric | Observed |
+| --- | ---: |
+| Executable size (approx.) | 3 MB |
+| Initialization | 21.96 ms |
+| Private resident memory before first open | 3.06 MiB |
+| Private resident memory after use (hidden) | 23.62 MiB |
+| Total working set after use (hidden) | 49.99 MiB |
+| Private commit after use (hidden) | 43.59 MiB |
+| First opening | 119.04 ms |
+| Reopening, atlas retained (6 samples) | 14.68 ms mean |
+| Reopening P95 | 15.90 ms |
+| Search/filter (9 samples) | 0.16 ms mean |
+| Selection/copy/dispatch (6 samples) | 6.30 ms mean |
 
-The application contains no runtime Rust crate dependencies. The build-only
-`cc` crate compiles a thin C++ Win32/Direct2D bridge against the Windows SDK.
-The x64 MSVC target uses the static CRT. Actions downloads the same
-unmodified **PxPlus IBM VGA8** font as Enricher from a pinned source
-revision and verifies its SHA-256; it is embedded and loaded only by this
-process. Local builds without `assets/PxPlus_IBM_VGA8.ttf` fall back to
-Consolas. See THIRD_PARTY_NOTICES.md.
+These are measured examples, not guarantees. Private working set is physical
+memory private to the process; total working set includes shared resident
+pages, and private commit is a separate allocation metric. The atlas and
+render target are retained after hiding for fast reopening. No idle polling,
+periodic rendering, persistent texture cache or forced working-set trimming
+is used. Short hidden intervals may include post-selection settings saves.
 
-The offline Emoji 15.1 dictionary is derived from Unicode emoji-test.txt.
-To regenerate the table with a newer version, run
-`python data/generate.py path/to/emoji-test.txt`, then update the documented
-version and corresponding test count. The picker itself never downloads
-anything. The Linux Actions artwork job fetches sparse checkouts at
-pinned revisions, validates the catalog and generates the image with
-CairoSVG/Pillow. It also generates a multi-resolution Windows icon from
-the Fluent Flat Smirking face (U+1F60F), embedded as a PE icon resource.
-A local build may use the generated files in `assets/` (`emoji-atlas.png`,
-`emoji-atlas.map`, `emoji-atlas.catalog.tsv`, `remoji.ico`); without the
-atlas or icon, the application uses the corresponding system fallback.
-The resource compiler dependency is build-only; no runtime library is added. To regenerate offline
-from local upstream checkouts:
+Select **Copiar estadísticas de rendimiento** to copy a local diagnostic
+report. It includes CPU identifier, DPI, shortcut, renderer, memory and
+timing counters, not the clipboard contents, selected text or search terms.
+Review the report before sharing. Timings measure CPU-side work and successful
+paint submission, not display scanout or completion in the receiving app.
 
-```bash
-python tools/build_emoji_atlas.py --fluent path/to/fluentui-emoji --twemoji path/to/twemoji
-```
+## Source and licenses
 
-See THIRD_PARTY_NOTICES.md for artwork provenance and licenses.
+- [Build, renderer and release instructions](DEVELOPMENT.md)
+- [Changelog](CHANGELOG.md)
+- [MIT license for original REmoji code and documentation](LICENSE)
+- [Third-party notices and artwork attribution](THIRD_PARTY_NOTICES.md)
 
-## Emoji rendering
-
-The Actions build generates a single lossless PNG sprite atlas ahead of time,
-then embeds it and a catalog-indexed source map in the executable. Microsoft's
-**Fluent Emoji Flat** is the primary artwork; Twemoji 15.1 supplies exact
-Unicode matches missing from Fluent (including country flags). Neither
-gradients from Fluent Color nor its 3D assets are used. Unavailable artwork
-falls back immediately to system monochrome, without changing the Unicode
-string copied to the clipboard. The build checks coverage and lists missing
-entries; it fails below 97% overall artwork coverage or 50% Fluent coverage.
-
-Each tile is 32 × 32 pixels (30 × 30 artwork plus a transparent border);
-3,782 entries fit in one 2048 × 1920 atlas, exactly 15 MiB of raw
-premultiplied pixel data. The compressed PNG size is printed by Actions
-and reported by the application. Windows WIC decodes the atlas only when
-the first visible emoji page needs it. Direct2D copies directly from the
-premultiplied BGRA WIC converter with `CreateBitmapFromWicBitmap`.
-The decoder, frame, converter and stream are then released. This removes
-the app-owned full-size temporary pixel buffer; WIC/Direct2D may still
-allocate internal staging memory. Each subsequent page draws indexed
-rectangles in the same texture. No fill timer, LRU, on-demand color
-rasterization or persistent cache. The texture and target are retained
-across DPI changes and hidden intervals, unless the device is lost or
-the renderer changes. A very high-DPI screen may show slight softness.
-
-The menu **Renderizado de emojis** offers Fluent Flat, monochrome and
-direct system color. The two experimental release-on-hide policies were
-removed after the 0.1.4 comparison; stale memory-policy records are ignored
-and dropped when settings are next saved. No idle worker or working-set
-trim is used.
-
-For controlled A/B comparisons, exit REmoji first; the previous explicit
-15 MiB buffer route remains available as a session-only command-line flag:
-
-```powershell
-.\remoji.exe --show
-.\remoji.exe --buffered-atlas --show
-.\remoji.exe --mono --show
-.\remoji.exe --direct-color --show
-```
-
-The mode flags must be supplied at first launch; a second invocation
-only shows the existing process. If the direct WIC method fails, REmoji
-automatically tries the buffered implementation and records the HRESULT.
-
-## Performance / testing
-
-From the picker or tray menu choose **Copiar estadísticas de rendimiento**.
-Paste the report into an issue or chat. Metrics are bounded fixed-size rings
-(512 recent observations per metric); min/mean/max are lifetime values.
-P50/P95 are recent-sample percentiles. The report includes process working
-set/peak, private commit, lifetime and completed-hidden-interval CPU,
-initialization, filter, paint CPU submission, selection/clipboard dispatch,
-and hotkey-to-first-successful-paint latency. Version 0.1.1 adds memory
-snapshots after startup, before opening and after hiding, target creation,
-paint commands vs EndDraw, first vs subsequent paints, paint times by tab
-and visible-page cache hits/misses. Version 0.1.3 measures the complete first paint, page readiness, embedded
-PNG bytes, artwork coverage by collection, texture bytes, WIC decode time,
-Direct2D bitmap creation and fallback draws. First-paint latency includes
-atlas loading when needed; paint command generation excludes it. Version
-0.1.5 reports the requested/actual loader, direct fallback count, peak
-app-owned staging bytes, WIC initialization, combined direct decode/copy
-latency (or separate buffered decode/upload latency), and memory at each
-stage including after source cleanup. These measurements do not measure
-internal allocations individually. Compare fresh processes without changing
-the renderer or mixing loader modes; open and hide several times, then
-copy the report via the tray while hidden. Version 0.1.6 also measures
-private resident working set on supported Windows versions (distinct from
-total working set and private commit); this diagnostic is retained in 0.1.7.
-The report retains a separate stream for
-opens after at least five minutes hidden. Timing does not measure compositor
-presentation, target-app paste completion or disk persistence. No polling
-worker or disk performance logs.
-
-Manual smoke test after the first Actions build:
-
-1. Run in Windows 11; open using the tray and Ctrl+Shift+F11 (or indicated fallback).
-2. In Notepad and a browser text field activate the fallback shortcut,
-   select a simple emoji and a joined sequence, and test copy-only.
-3. Switch tabs, search in English/Spanish, pin an entry and verify mixed
-   used items after restarting.
-4. Test shortcut capture, tray hiding/restoration, start-on-login and Exit.
-5. Check cursor-centered placement near each screen edge and on a second
-   monitor at different DPI. Leave hidden for at least
-   five minutes, open again and copy the performance report.
-
-Current release history: [CHANGELOG.md](CHANGELOG.md).
+The Unicode data, Fluent Flat and Twemoji artwork, and PxPlus IBM VGA8
+font retain their own licenses. The distribution includes their notices.
+Contributions and bug reports are welcome through this repository.

@@ -82,14 +82,75 @@ jobs:
         run: cargo test
       - name: Build native release
         run: cargo build --release
+      - name: Collect Rust runtime license notices
+        shell: pwsh
+        run: |
+          $doc = Join-Path ((rustc --print sysroot).Trim()) 'share/doc/rust'
+          $dest = 'release-notices/rust'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          foreach ($file in @('LICENSE-MIT', 'LICENSE-APACHE')) {
+            $source = Join-Path $doc $file
+            if (!(Test-Path -LiteralPath $source)) { throw "Missing Rust license: $source" }
+            Copy-Item -LiteralPath $source -Destination $dest
+          }
+          $copyright = @('COPYRIGHT-library.html', 'COPYRIGHT.html') |
+            Where-Object { Test-Path -LiteralPath (Join-Path $doc $_) } |
+            Select-Object -First 1
+          if (!$copyright) { throw 'Rust toolchain copyright report not found' }
+          Copy-Item -LiteralPath (Join-Path $doc $copyright) -Destination $dest
+          $summary = Join-Path $doc 'COPYRIGHT'
+          if (Test-Path -LiteralPath $summary) {
+            Copy-Item -LiteralPath $summary -Destination $dest
+          }
+          $additional = Join-Path $doc 'licenses'
+          if (Test-Path -LiteralPath $additional) {
+            Copy-Item -LiteralPath $additional -Destination $dest -Recurse
+          }
+          rustc --version | Set-Content -LiteralPath "$dest/toolchain.txt" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: REmoji-windows-x64
           path: |
             target/release/remoji.exe
+            LICENSE
+            README.md
+            DEVELOPMENT.md
+            CHANGELOG.md
             THIRD_PARTY_NOTICES.md
             assets/FONT-LICENSE.txt
+            assets/FONT-CC-BY-SA-4.0.txt
             assets/FLUENT-LICENSE.txt
             assets/TWEMOJI-LICENSE.txt
             data/UNICODE-LICENSE.txt
+            release-notices/rust/
           if-no-files-found: error
+      - name: Prepare tagged release ZIP and SHA-256
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (!$version -or $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Release tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          $stage = Join-Path $env:RUNNER_TEMP 'remoji-release-stage'
+          $output = Join-Path $env:RUNNER_TEMP 'remoji-release-assets'
+          foreach ($dir in @($stage, $output, "$stage/assets", "$stage/data")) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          }
+          Copy-Item -LiteralPath 'target/release/remoji.exe' -Destination $stage
+          Copy-Item -LiteralPath @('LICENSE', 'README.md', 'DEVELOPMENT.md', 'CHANGELOG.md', 'THIRD_PARTY_NOTICES.md') -Destination $stage
+          Copy-Item -LiteralPath @('assets/FONT-LICENSE.txt', 'assets/FONT-CC-BY-SA-4.0.txt', 'assets/FLUENT-LICENSE.txt', 'assets/TWEMOJI-LICENSE.txt') -Destination "$stage/assets"
+          Copy-Item -LiteralPath 'data/UNICODE-LICENSE.txt' -Destination "$stage/data"
+          Copy-Item -LiteralPath 'release-notices' -Destination $stage -Recurse
+          $name = "REmoji-v$version-windows-x64.zip"
+          $zip = Join-Path $output $name
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $name" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: REmoji-release-windows-x64
+          path: ${{ runner.temp }}/remoji-release-assets/
+          if-no-files-found: error
+          compression-level: 0

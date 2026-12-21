@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0
+
+First stable release, based on the verified 0.1.7 runtime.
+
+- 4,134 built-in entries, including the Emoji 15.1 catalog, custom entries,
+  ranked history, pins and an embedded Fluent Flat / Twemoji atlas.
+- Cursor-centered native picker, configurable hotkeys, close-on-selection
+  automatic paste, tray controls and optional start with Windows.
+- No changes to the renderer, search, selection behavior or storage format
+  since 0.1.7.
+- Add an MIT license for the original application code, correct Unicode
+  attribution and include third-party artwork, font and Rust notices.
+- Streamline the README, document limitations, privacy, uninstalling,
+  performance measurements and maintainers' release procedure.
+- Produce a ready-to-publish Windows x64 ZIP with SHA-256 checksum on
+  version-tag builds; keep the regular Windows Actions artifact.
+
 ## 0.1.7
 
 - Restore the 0.1.5 close-on-selection behavior and original clipboard/paste

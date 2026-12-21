@@ -5,6 +5,7 @@ Original font collection: https://int10h.org/oldschool-pc-fonts/
 Source/license: https://int10h.org/oldschool-pc-fonts/readme/
 Redistribution license: Creative Commons Attribution-ShareAlike 4.0 International
 https://creativecommons.org/licenses/by-sa/4.0/
+Full license text: FONT-CC-BY-SA-4.0.txt
 Unmodified font file, from Enricher's pinned source asset:
 https://github.com/stranno/Enricher/blob/b6048f0f189559ecfb771bf2e5918bbe4abf78ae/assets/PxPlus_IBM_VGA8.ttf
 Font SHA-256: 4498eff500552b092bf08fc31633fbe5fe92d690c89cd12847ecffee1dc79307

@@ -1,0 +1,128 @@
+# Development and release
+
+## Build
+
+Requirements: Windows 11 x64, Windows SDK, Visual Studio C++ Build Tools
+and stable Rust with the MSVC target. Run from the repository root:
+
+```powershell
+cargo test
+cargo build --release
+```
+
+Output: `target/release/remoji.exe`.
+
+The application has no runtime Rust crate dependencies outside the standard
+library. The build-only `cc` crate compiles the Win32/Direct2D bridge and
+`embed-resource` builds the optional PE icon resource. The x64 MSVC target
+uses the static CRT. The Windows graphics and imaging APIs are provided by
+the OS. Local builds without optional artwork and font files use system
+fallbacks.
+
+GitHub Actions runs the atlas generator tests, Rust tests and a native Windows
+release build on main/master pushes, tags, pull requests and manual runs.
+The Linux artwork job fetches pinned sparse upstream checkouts and generates
+the assets with CairoSVG and Pillow. The Windows job fetches the unmodified
+PxPlus IBM VGA8 font from a pinned Enricher revision and verifies its SHA-256.
+The shipping executable makes no asset downloads. See
+[third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Catalog and renderer
+
+Emoji entries are generated from Unicode Emoji 15.1's emoji-test.txt:
+
+```text
+python data/generate.py path/to/emoji-test.txt
+```
+
+When updating the catalog, update the documented Unicode version and counts,
+tests, source notice and artwork. The atlas map uses the exact catalog order.
+To regenerate the artwork on a system with CairoSVG and Pillow from local
+upstream checkouts:
+
+```bash
+python tools/build_emoji_atlas.py --fluent path/to/fluentui-emoji --twemoji path/to/twemoji
+```
+
+The generated files are `assets/emoji-atlas.png`, `emoji-atlas.map`,
+`emoji-atlas.catalog.tsv`, `remoji.ico` and upstream artwork license notices.
+The build verifies map size, ordering, source values and PNG dimensions.
+Coverage must be at least 97% overall and 50% Fluent; the tested 15.1 atlas
+covers all 3,782 entries (3,145 Fluent Flat, 637 Twemoji).
+
+Each 32 × 32 tile contains 30 × 30 artwork plus a transparent border.
+The 2048 × 1920 image is 15 MiB in premultiplied BGRA, compressed to about
+2.26 MiB in the executable in the tested build. WIC decodes the atlas on
+first use; Direct2D creates a bitmap directly from the WIC converter and
+releases the temporary source objects. No application-owned full-size
+staging buffer is needed in the default loader. WIC and Direct2D may still
+allocate their own internal buffers. Later draws use indexed rectangles.
+The atlas/target persist while hidden, unless device loss or a change of
+renderer requires rebuilding. Missing sprites use monochrome system fonts.
+
+The menu provides atlas, monochrome and direct system color modes. The
+previous buffered route remains a compatibility fallback and a diagnostic
+startup option. Exit REmoji before selecting any of these session flags:
+
+```powershell
+.\remoji.exe --show
+.\remoji.exe --buffered-atlas --show
+.\remoji.exe --mono --show
+.\remoji.exe --direct-color --show
+```
+
+## Diagnostics and manual tests
+
+The performance report stores bounded 512-sample rings; min/average/max are
+lifetime values and percentiles use recent samples. It separates cold and
+warm openings, first/subsequent paints, command generation and EndDraw,
+per-tab metrics, atlas creation and decode/upload, explicit staging memory,
+private resident memory (when supported), and search/clipboard dispatch.
+The first paint includes needed atlas loading; command generation excludes
+it. There is a dedicated stream for openings after five minutes hidden.
+Compare results from fresh processes with the same renderer, DPI and loader.
+Do not infer monitor presentation time, app-internal paste processing time
+or disk latency from these metrics. Hidden CPU samples can include the
+usage save after a selection.
+
+Before publishing, test on Windows 11:
+
+1. Launch from a fresh settings directory or profile, check icon and tray.
+2. Open via hotkey in Notepad and a browser text field; paste basic emoji,
+   joined sequences, kaomoji and symbols; verify copy-only behavior.
+3. Confirm close-on-selection, outside dismissal, pointer-centered placement
+   at screen edges, scrollbar, search, pins and settings after restart.
+4. Check configurable shortcut conflicts, tray hide/restore, autostart
+   on/off and explicit Exit.
+5. Check on a second monitor/different DPI if available, then reopen after
+   five minutes hidden. Copy the report.
+6. Verify the release ZIP extracts, all notices are present, the SHA-256
+   matches and the executable reports the expected version.
+
+## Publishing a GitHub Release
+
+For a release, update Cargo.toml, both native version strings, README
+version-specific examples and CHANGELOG.md. Commit and push, then create
+and push an annotated tag matching the version. For 1.0.0:
+
+```powershell
+git tag -a v1.0.0 -m "REmoji 1.0.0"
+git push origin v1.0.0
+```
+
+The normal `REmoji-windows-x64` Actions artifact remains available.
+A version tag also produces `REmoji-release-windows-x64`, containing
+the distribution ZIP and its SHA-256 sidecar. Download that artifact from
+the successful **tag** workflow, extract the outer Actions archive, and
+attach the inner ZIP and its matching checksum to a new GitHub Release
+for the existing tag. Do not upload a naked executable without the
+notices. The ZIP puts executable and distribution documentation at its root,
+with third-party notices under the included directories.
+Use **REmoji 1.0.0** as the release title and the corresponding changelog
+entry as release notes. The workflow does not publish releases or require
+repository write permissions.
+
+Assets are pinned and the font hash is checked; the Rust stable toolchain,
+build dependencies and runner images may change, so the build is not
+claimed to be bit-for-bit reproducible. The checksum verifies the particular
+published archive; it is not a code signature.
