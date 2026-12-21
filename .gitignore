@@ -1,0 +1,4 @@
+/target/
+*.exe
+*.pdb
+/assets/PxPlus_IBM_VGA8.ttf

@@ -1,0 +1,41 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Select stable
+        run: rustup default stable
+      - name: Fetch and verify the Enricher VGA font
+        shell: pwsh
+        run: |
+          $font = 'assets/PxPlus_IBM_VGA8.ttf'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/stranno/Enricher/b6048f0f189559ecfb771bf2e5918bbe4abf78ae/assets/PxPlus_IBM_VGA8.ttf' -OutFile $font
+          $sha = (Get-FileHash $font -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne '4498eff500552b092bf08fc31633fbe5fe92d690c89cd12847ecffee1dc79307') { throw 'Unexpected VGA font hash' }
+      - name: Test dictionary and settings
+        run: cargo test
+      - name: Build native release
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REmoji-windows-x64
+          path: |
+            target/release/remoji.exe
+            THIRD_PARTY_NOTICES.md
+            assets/FONT-LICENSE.txt
+            data/UNICODE-LICENSE.txt
+          if-no-files-found: error

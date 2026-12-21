@@ -1,0 +1,584 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <cstring>
+#include <shellapi.h>
+#include <psapi.h>
+#include <d2d1_1.h>
+#include <dwrite_3.h>
+#include <commctrl.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cwchar>
+#include <sstream>
+#include <iomanip>
+#include <string>
+#include <vector>
+
+struct Settings { uint32_t tray, autostart, modifiers, key, paste; };
+extern "C" {
+    void remoji_init();
+    const uint8_t* remoji_font_data(uint32_t*);
+    void remoji_query(uint32_t, const wchar_t*, uint32_t);
+    uint32_t remoji_count();
+    uint32_t remoji_catalog_count();
+    uint32_t remoji_item(uint32_t,uint32_t,wchar_t*,uint32_t);
+    uint32_t remoji_kind(uint32_t);
+    bool remoji_pinned(uint32_t);
+    bool remoji_record(uint32_t,bool);
+    Settings remoji_get_settings();
+    bool remoji_set_settings(Settings);
+    uint32_t remoji_settings_path(wchar_t*,uint32_t);
+}
+namespace {
+constexpr UINT WM_TRAY = WM_APP + 1;
+constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
+constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
+constexpr float WIDTH=524, HEIGHT=407, GRID_TOP=88, GRID_BOTTOM=341;
+constexpr float TAB_TOP=55, TAB_BOTTOM=85;
+constexpr wchar_t CLASS_NAME[]=L"REmoji.Native.1";
+constexpr wchar_t RUN_NAME[]=L"REmoji";
+constexpr wchar_t RUN_PATH[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+HWND window=nullptr, edit=nullptr, target=nullptr;
+HINSTANCE instance=nullptr;
+HICON app_icon=nullptr;
+UINT taskbar_created=0;
+Settings settings{};
+bool shown=false, menu_active=false, capture=false, tray_added=false, changing=false;
+bool custom_registered=false, dot_registered=false, emoji_registered=false;
+UINT tab=0, selected=0, offset=0, dpi=96;
+UINT result_count=0;
+UINT64 opens=0, searches=0, inserts=0, pastes=0, copies=0, failures=0, saves_failed=0;
+UINT64 init_tick=0, first_draw_tick=0, hide_tick=0, idle_cpu_start=0, idle_sample_ticks=0, idle_cpu_ticks=0;
+double init_ms=0;
+LARGE_INTEGER frequency{};
+HBRUSH edit_brush=nullptr;
+HFONT edit_font=nullptr;
+ID2D1Factory* d2d=nullptr;
+IDWriteFactory* dw=nullptr;
+ID2D1HwndRenderTarget* rt=nullptr;
+ID2D1SolidColorBrush* brush=nullptr;
+IDWriteTextFormat* small=nullptr;
+IDWriteTextFormat* regular=nullptr;
+IDWriteTextFormat* emoji_font=nullptr;
+IDWriteTextFormat* kao_font=nullptr;
+IDWriteTextFormat* symbol_font=nullptr;
+IDWriteTextFormat* title_font=nullptr;
+IDWriteFactory5* dw5=nullptr;
+IDWriteInMemoryFontFileLoader* font_loader=nullptr;
+IDWriteFontCollection1* ui_collection=nullptr;
+HANDLE gdi_font=nullptr;
+std::wstring ui_family=L"Consolas";
+bool load_ui_font(){
+    uint32_t size=0;const uint8_t* bytes=remoji_font_data(&size);
+    if(!size||FAILED(dw->QueryInterface(__uuidof(IDWriteFactory5),reinterpret_cast<void**>(&dw5))))return false;
+    if(FAILED(dw5->CreateInMemoryFontFileLoader(&font_loader)))return false;
+    if(FAILED(dw5->RegisterFontFileLoader(font_loader))){font_loader->Release();font_loader=nullptr;return false;}
+    IDWriteFontFile* file=nullptr;IDWriteFontSetBuilder1* builder=nullptr;IDWriteFontSet* set=nullptr;
+    HRESULT hr=font_loader->CreateInMemoryFontFileReference(dw5,bytes,size,nullptr,&file);
+    if(SUCCEEDED(hr))hr=dw5->CreateFontSetBuilder(&builder);
+    if(SUCCEEDED(hr))hr=builder->AddFontFile(file);
+    if(SUCCEEDED(hr))hr=builder->CreateFontSet(&set);
+    if(SUCCEEDED(hr))hr=dw5->CreateFontCollectionFromFontSet(set,&ui_collection);
+    if(set)set->Release();if(builder)builder->Release();if(file)file->Release();
+    if(FAILED(hr)||!ui_collection||!ui_collection->GetFontFamilyCount())return false;
+    IDWriteFontFamily* family=nullptr;IDWriteLocalizedStrings* names=nullptr;
+    if(SUCCEEDED(static_cast<IDWriteFontCollection*>(ui_collection)->GetFontFamily(0,&family))&&SUCCEEDED(family->GetFamilyNames(&names))){
+        UINT32 len=0;if(SUCCEEDED(names->GetStringLength(0,&len))){
+            std::vector<wchar_t> b(len+1);
+            if(SUCCEEDED(names->GetString(0,b.data(),len+1)))ui_family=b.data();
+        }
+    }
+    if(names)names->Release();if(family)family->Release();
+    DWORD n=0;gdi_font=AddFontMemResourceEx(const_cast<uint8_t*>(bytes),size,nullptr,&n);
+    return ui_family!=L"Consolas";
+}
+
+template<typename T> void release(T*& p) { if(p){p->Release();p=nullptr;} }
+UINT64 tick() { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return UINT64(v.QuadPart); }
+double ms(UINT64 diff) { return 1000.0*double(diff)/double(frequency.QuadPart); }
+UINT64 filetime_value(FILETIME f){return (UINT64(f.dwHighDateTime)<<32)|f.dwLowDateTime;}
+UINT64 cpu_now() {
+    FILETIME a{},b{},c{},d{};
+    return GetProcessTimes(GetCurrentProcess(),&a,&b,&c,&d)?filetime_value(c)+filetime_value(d):0;
+}
+// Fixed bounded sample ring: no allocations on the measured path.
+struct Samples {
+    std::array<double,512> values{};
+    size_t pos=0, used=0; UINT64 total=0; double sum=0,minimum=0,maximum=0;
+    void add(double v) {
+        values[pos]=v;pos=(pos+1)%values.size();used=std::min(used+1,values.size());
+        if(!total || v<minimum)minimum=v;
+        if(!total || v>maximum)maximum=v;
+        ++total;sum+=v;
+    }
+    void report(std::wostringstream& out,const wchar_t* name) const {
+        out<<name<<L": n="<<total;
+        if(total) {
+            auto sorted=values;
+            std::sort(sorted.begin(),sorted.begin()+used);
+            size_t p50=(used-1)/2, p95=(95*(used-1)+99)/100;
+            out<<L" min="<<minimum<<L" avg="<<sum/double(total)<<L" p50="<<sorted[p50]
+               <<L" p95="<<sorted[p95]<<L" max="<<maximum<<L" ms (recent percentiles, n="<<used<<L")";
+        }
+        out<<L"\r\n";
+    }
+};
+Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_after_long_idle;
+double last_idle_ms=0;
+float scale(){return float(dpi)/96.f;}
+int px(float x){return int(x*scale()+0.5f);}
+D2D1_COLOR_F color(uint32_t hex) {return D2D1::ColorF(hex);}
+void ink(uint32_t c){brush->SetColor(color(c));}
+void rect(float x,float y,float w,float h,uint32_t c){
+    ink(c);rt->FillRectangle(D2D1::RectF(x,y,x+w,y+h),brush);
+}
+void line(float x,float y,float x2,float y2,uint32_t c){
+    ink(c);rt->DrawLine(D2D1::Point2F(x,y),D2D1::Point2F(x2,y2),brush,1.f);
+}
+void text(const wchar_t* s,IDWriteTextFormat* f,float x,float y,float w,float h,uint32_t c,bool coloured=false){
+    if(!s||!f||w<=0||h<=0)return;
+    ink(c);
+    auto opts=D2D1_DRAW_TEXT_OPTIONS_CLIP;
+    if(coloured) opts=static_cast<D2D1_DRAW_TEXT_OPTIONS>(opts|D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    rt->DrawText(s,UINT32(wcslen(s)),f,D2D1::RectF(x,y,x+w,y+h),brush,opts);
+}
+bool format(IDWriteTextFormat** out,const wchar_t* family,float size,bool centered=false,IDWriteFontCollection* collection=nullptr){
+    if(FAILED(dw->CreateTextFormat(family,collection,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,size,L"en-US",out)))return false;
+    (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    (*out)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if(centered)(*out)->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    return true;
+}
+bool init_drawing(){
+    if(FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,&d2d)))return false;
+    if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+        reinterpret_cast<IUnknown**>(&dw))))return false;
+    bool custom=load_ui_font();
+    auto* coll=custom?ui_collection:nullptr;
+    return format(&small,ui_family.c_str(),12,false,coll)&&format(&regular,ui_family.c_str(),15,false,coll)&&
+      format(&title_font,ui_family.c_str(),17,false,coll)&&format(&emoji_font,L"Segoe UI Emoji",27,true)&&
+      format(&kao_font,L"Consolas",15,true)&&format(&symbol_font,L"Segoe UI Symbol",23,true);
+}
+void discard_target(){release(brush);release(rt);}
+bool make_target(){
+    if(rt)return true;
+    RECT r{};GetClientRect(window,&r);
+    auto props=D2D1::RenderTargetProperties();
+    props.dpiX=float(dpi);props.dpiY=float(dpi);
+    if(FAILED(d2d->CreateHwndRenderTarget(props,D2D1::HwndRenderTargetProperties(window,
+       D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom))),&rt)))return false;
+    if(FAILED(rt->CreateSolidColorBrush(color(0xffffff),&brush))){discard_target();return false;}
+    return true;
+}
+void layout_edit(){
+    if(!edit)return;
+    MoveWindow(edit,px(14),px(30),px(WIDTH-28),px(24),TRUE);
+    HFONT f=CreateFontW(-px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+     OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH,gdi_font?ui_family.c_str():L"Consolas");
+    if(f){SendMessageW(edit,WM_SETFONT,reinterpret_cast<WPARAM>(f),TRUE);
+        if(edit_font)DeleteObject(edit_font);edit_font=f;}
+}
+UINT columns(){return tab==1||tab==3?8:tab==2||tab==4?2:4;}
+UINT rows(){return tab==1||tab==3?5:6;}
+UINT page_size(){return columns()*rows();}
+float cell_w(){return (WIDTH-20.f)/columns();}
+float cell_h(){return (GRID_BOTTOM-GRID_TOP)/rows();}
+void ensure_visible(){
+    if(!result_count){selected=offset=0;return;}
+    selected=std::min(selected,result_count-1);
+    const UINT cols=columns(), size=page_size();
+    if(selected<offset)offset=(selected/cols)*cols;
+    if(selected>=offset+size)offset=((selected/cols)-rows()+1)*cols;
+    const UINT end_row=(result_count-1)/cols;
+    UINT max_offset=end_row+1>rows()?(end_row+1-rows())*cols:0;
+    offset=std::min(offset,max_offset);
+}
+void redraw(){if(shown)InvalidateRect(window,nullptr,FALSE);}
+void query(bool reset=true){
+    wchar_t q[256]{};GetWindowTextW(edit,q,256);
+    UINT64 start=tick();remoji_query(tab,q,uint32_t(wcslen(q)));
+    result_count=remoji_count();search_latency.add(ms(tick()-start));++searches;
+    if(reset)selected=offset=0;ensure_visible();redraw();
+}
+void set_tab(UINT value){tab=value%5;selected=offset=0;query();}
+void move_selection(int delta){
+    if(!result_count)return;
+    int64_t n=int64_t(selected)+delta;
+    selected=UINT(std::clamp<int64_t>(n,0,int64_t(result_count)-1));
+    ensure_visible();redraw();
+}
+void paint(){
+    if(!make_target()){
+        // Device/driver failure is visible, rather than a silently blank picker.
+        PAINTSTRUCT p{};HDC dc=BeginPaint(window,&p);
+        RECT r{};GetClientRect(window,&r);
+        FillRect(dc,&r,reinterpret_cast<HBRUSH>(COLOR_WINDOW+1));
+        DrawTextW(dc,L"Direct2D is unavailable. Reopen REmoji or update the display driver.",-1,&r,DT_CENTER|DT_WORDBREAK);
+        EndPaint(window,&p);
+        return;
+    }
+    PAINTSTRUCT p{};BeginPaint(window,&p);
+    UINT64 start=tick();
+    rt->BeginDraw();rt->Clear(color(0x111418));
+    text(L"REMOJI / 0.1.0",title_font,12,2,290,25,0x9fe0c0);
+    text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
+    if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
+    constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
+    for(UINT i=0;i<5;i++){
+        float x=10+i*(WIDTH-20)/5;
+        if(i==tab)rect(x,TAB_TOP,(WIDTH-20)/5-2,TAB_BOTTOM-TAB_TOP,0x245044);
+        text(tabs[i],regular,x+7,TAB_TOP,(WIDTH-20)/5-9,TAB_BOTTOM-TAB_TOP,i==tab?0xffffff:0x9ba8b5);
+    }
+    line(10,TAB_BOTTOM,WIDTH-10,TAB_BOTTOM,0x456259);
+    if(!capture){
+        if(!result_count)text(L"No hay resultados.",regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
+        const UINT cols=columns(), page=page_size();
+        for(UINT n=0;n<page && offset+n<result_count;n++){
+            UINT i=offset+n;float x=10+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
+            if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
+            wchar_t s[256]{};remoji_item(i,0,s,256);
+            UINT kind=remoji_kind(i);
+            auto* font=kind==1?emoji_font:kind==3?symbol_font:kao_font;
+            text(s,font,x+3,y+1,cell_w()-6,cell_h()-2,0xe9f0e9,kind==1);
+            if(remoji_pinned(i))text(L"*",small,x+4,y,12,12,0xe9d783);
+        }
+    }
+    line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
+    wchar_t description[256]{}, count[64]{};
+    if(result_count)remoji_item(selected,1,description,256);
+    swprintf_s(count,L"%u / %u",result_count?selected+1:0,result_count);
+    text(description,small,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
+    text(count,small,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
+    text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small,12,366,WIDTH-24,18,0xa0a8ad);
+    text(L"ESC ocultar  F10 menú",small,12,384,WIDTH-24,18,0xa0a8ad);
+    HRESULT hr=rt->EndDraw();EndPaint(window,&p);
+    if(hr==D2DERR_RECREATE_TARGET){discard_target();redraw();return;}
+    if(SUCCEEDED(hr)){
+        UINT64 end=tick();paint_latency.add(ms(end-start));
+        if(first_draw_tick){double duration=ms(end-first_draw_tick);open_latency.add(duration);if(last_idle_ms>=300000)open_after_long_idle.add(duration);first_draw_tick=0;}
+    }
+}
+bool set_clipboard(const wchar_t* s){
+    if(!s||!*s)return false;
+    SIZE_T size=(wcslen(s)+1)*sizeof(wchar_t);
+    HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,size);if(!h)return false;
+    void* p=GlobalLock(h);if(!p){GlobalFree(h);return false;}
+    memcpy(p,s,size);GlobalUnlock(h);
+    if(!OpenClipboard(window)){GlobalFree(h);return false;}
+    bool ok=EmptyClipboard()!=FALSE && SetClipboardData(CF_UNICODETEXT,h)!=nullptr;
+    CloseClipboard();if(!ok)GlobalFree(h);
+    return ok;
+}
+void hide_picker(bool restore){
+    if(!shown)return;
+    shown=false;capture=false;ShowWindow(window,SW_HIDE);
+    hide_tick=tick();idle_cpu_start=cpu_now();
+    if(restore&&target&&IsWindow(target))SetForegroundWindow(target);
+}
+void select_item(bool copy_only){
+    if(!result_count)return;
+    UINT64 start=tick();
+    wchar_t value[1024]{};remoji_item(selected,0,value,1024);
+    if(!set_clipboard(value)){++failures;MessageBeep(MB_ICONWARNING);return;}
+    ++copies;
+    ++inserts;
+    // Explicit user action only; do not deliver input to a different foreground window.
+    HWND previous=target; hide_picker(true);
+    if(!copy_only&&settings.paste&&previous&&previous==GetForegroundWindow()&&
+       !IsIconic(previous)&&!(GetAsyncKeyState(VK_CONTROL)&0x8000)&&
+       !(GetAsyncKeyState(VK_MENU)&0x8000)&&!(GetAsyncKeyState(VK_SHIFT)&0x8000)&&
+       !(GetAsyncKeyState(VK_LWIN)&0x8000)&&!(GetAsyncKeyState(VK_RWIN)&0x8000)){
+        INPUT keys[4]{};
+        for(auto& k:keys)k.type=INPUT_KEYBOARD;
+        keys[0].ki.wVk=VK_CONTROL;keys[1].ki.wVk='V';
+        keys[2].ki.wVk='V';keys[2].ki.dwFlags=KEYEVENTF_KEYUP;
+        keys[3].ki.wVk=VK_CONTROL;keys[3].ki.dwFlags=KEYEVENTF_KEYUP;
+        if(SendInput(4,keys,sizeof(INPUT))==4)++pastes;else ++failures;
+    }
+    insert_latency.add(ms(tick()-start));
+    if(!remoji_record(selected,false))++saves_failed;
+}
+void place(){
+    POINT p{};GetCursorPos(&p);
+    if(target&&IsWindow(target)){
+        GUITHREADINFO g{};g.cbSize=sizeof(g);
+        DWORD thread=GetWindowThreadProcessId(target,nullptr);
+        if(thread&&GetGUIThreadInfo(thread,&g)&&g.hwndCaret){
+            POINT c{g.rcCaret.left,g.rcCaret.bottom+4};
+            if(ClientToScreen(g.hwndCaret,&c))p=c;
+        }
+    }
+    HMONITOR mon=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);
+    MONITORINFO m{};m.cbSize=sizeof(m);
+    if(!GetMonitorInfoW(mon,&m)){m.rcWork={0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)};}
+    // Move first to let per-monitor DPI notification update our pixel size.
+    SetWindowPos(window,nullptr,p.x,p.y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
+    UINT current=GetDpiForWindow(window);if(current)dpi=current;
+    int w=px(WIDTH),h=px(HEIGHT);
+    int left=std::clamp<int>(p.x,m.rcWork.left,std::max<int>(m.rcWork.left,m.rcWork.right-w));
+    int top=p.y+h>m.rcWork.bottom?p.y-h-8:p.y;
+    top=std::clamp<int>(top,m.rcWork.top,std::max<int>(m.rcWork.top,m.rcWork.bottom-h));
+    SetWindowPos(window,HWND_TOPMOST,left,top,w,h,SWP_NOACTIVATE);
+    layout_edit();
+}
+void show_picker(bool from_hotkey=false){
+    if(shown){hide_picker(true);return;}
+    first_draw_tick=tick();
+    if(hide_tick){
+        UINT64 dt=first_draw_tick-hide_tick;last_idle_ms=ms(dt);idle_gap.add(last_idle_ms);idle_sample_ticks+=dt;
+        UINT64 cpu=cpu_now();if(cpu>=idle_cpu_start)idle_cpu_ticks+=cpu-idle_cpu_start;
+    }
+    target=from_hotkey?GetForegroundWindow():nullptr;if(target==window)target=nullptr;
+    tab=0;selected=offset=0;capture=false;
+    changing=true;SetWindowTextW(edit,L"");changing=false;
+    place();shown=true;++opens;query();ShowWindow(window,SW_SHOWNORMAL);
+    SetForegroundWindow(window);SetFocus(edit);InvalidateRect(window,nullptr,FALSE);
+    UpdateWindow(window);
+}
+NOTIFYICONDATAW nid(){
+    NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=window;n.uID=1;
+    n.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;n.uCallbackMessage=WM_TRAY;
+    n.hIcon=app_icon;wcscpy_s(n.szTip,L"REmoji");return n;
+}
+void set_tray(bool enable){
+    auto n=nid();
+    if(enable&&!tray_added)tray_added=Shell_NotifyIconW(NIM_ADD,&n)!=FALSE;
+    if(!enable&&tray_added){Shell_NotifyIconW(NIM_DELETE,&n);tray_added=false;}
+}
+bool set_startup(bool enable){
+    HKEY key{};if(RegCreateKeyExW(HKEY_CURRENT_USER,RUN_PATH,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)return false;
+    LONG result;
+    if(enable){
+        wchar_t exe[32768]{};DWORD len=GetModuleFileNameW(nullptr,exe,32768);
+        if(!len||len>=32768){RegCloseKey(key);return false;}
+        std::wstring cmd=L"\""+std::wstring(exe)+L"\"";
+        result=RegSetValueExW(key,RUN_NAME,0,REG_SZ,reinterpret_cast<const BYTE*>(cmd.c_str()),DWORD((cmd.size()+1)*sizeof(wchar_t)));
+    }else{
+        result=RegDeleteValueW(key,RUN_NAME);if(result==ERROR_FILE_NOT_FOUND)result=ERROR_SUCCESS;
+    }
+    RegCloseKey(key);return result==ERROR_SUCCESS;
+}
+void save_settings(){if(!remoji_set_settings(settings)){++saves_failed;MessageBeep(MB_ICONWARNING);}}
+bool register_custom(UINT mods,UINT vk){
+    if(custom_registered&&settings.modifiers==mods&&settings.key==vk)return true;
+    Settings old=settings;
+    if(custom_registered){UnregisterHotKey(window,HK_CUSTOM);custom_registered=false;}
+    custom_registered=RegisterHotKey(window,HK_CUSTOM,mods|MOD_NOREPEAT,vk)!=FALSE;
+    if(custom_registered){settings.modifiers=mods;settings.key=vk;return true;}
+    custom_registered=RegisterHotKey(window,HK_CUSTOM,old.modifiers|MOD_NOREPEAT,old.key)!=FALSE;
+    settings=old;return false;
+}
+void initial_hotkeys(){
+    custom_registered=RegisterHotKey(window,HK_CUSTOM,settings.modifiers|MOD_NOREPEAT,settings.key)!=FALSE;
+    if(!custom_registered){
+        constexpr UINT choices[]={VK_F11,VK_F9,VK_F8,VK_F7};
+        for(UINT vk:choices)if(RegisterHotKey(window,HK_CUSTOM,MOD_CONTROL|MOD_SHIFT|MOD_NOREPEAT,vk)){
+            custom_registered=true;settings.modifiers=MOD_CONTROL|MOD_SHIFT;settings.key=vk;save_settings();break;}
+    }
+    // Windows reserves these shortcuts on many builds. No global keyboard hook.
+    dot_registered=RegisterHotKey(window,HK_WIN_DOT,MOD_WIN|MOD_NOREPEAT,VK_OEM_PERIOD)!=FALSE;
+    emoji_registered=RegisterHotKey(window,HK_EMOJI_KEY,MOD_WIN|MOD_SHIFT|MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,VK_SPACE)!=FALSE;
+}
+std::wstring hotkey_label(){
+    std::wstring s;
+    if(settings.modifiers&MOD_CONTROL)s+=L"Ctrl+";
+    if(settings.modifiers&MOD_SHIFT)s+=L"Shift+";
+    if(settings.modifiers&MOD_ALT)s+=L"Alt+";
+    if(settings.modifiers&MOD_WIN)s+=L"Win+";
+    wchar_t key[64]{};UINT scan=MapVirtualKeyW(settings.key,MAPVK_VK_TO_VSC);
+    if(GetKeyNameTextW(LONG(scan<<16),key,64))s+=key;else s+=std::to_wstring(settings.key);
+    if(!custom_registered)s+=L" (unavailable)";
+    return s;
+}
+std::wstring stats(){
+    std::wostringstream out;out<<std::fixed<<std::setprecision(3);
+    out<<L"REmoji 0.1.0 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
+    SYSTEM_INFO si{};GetNativeSystemInfo(&si);
+    out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
+    out<<L"UI font: "<<ui_family<<L"\r\n";
+    out<<L"DPI: "<<dpi<<L" | entries: "<<remoji_catalog_count()<<L" | total uptime: "<<ms(tick()-init_tick)/1000<<L" s\r\n";
+    PROCESS_MEMORY_COUNTERS_EX pm{};pm.cb=sizeof(pm);
+    if(GetProcessMemoryInfo(GetCurrentProcess(),reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),sizeof(pm))){
+        constexpr double mib=1024.*1024.;
+        out<<L"Working set: "<<pm.WorkingSetSize/mib<<L" MiB | peak: "<<pm.PeakWorkingSetSize/mib
+           <<L" MiB | private commit: "<<pm.PrivateUsage/mib<<L" MiB\r\n";
+    }
+    double elapsed=ms(tick()-init_tick);
+    if(elapsed>0)out<<L"Process CPU (lifetime, one core=100%): "<<double(cpu_now())/10000.0/elapsed*100<<L"%\r\n";
+    if(idle_sample_ticks)out<<L"CPU during completed hidden intervals: "<<double(idle_cpu_ticks)/10000.0/ms(idle_sample_ticks)*100<<L"%\r\n";
+    else out<<L"CPU while hidden: no completed interval\r\n";
+    out<<L"Initialization: "<<init_ms<<L" ms\r\n";
+    out<<L"Opens: "<<opens<<L" | queries: "<<searches<<L" | selections: "<<inserts<<L" | clipboard copies: "<<copies
+       <<L" | paste input accepted: "<<pastes<<L" | copy/input failures: "<<failures<<L" | save failures: "<<saves_failed<<L"\r\n";
+    open_latency.report(out,L"Open to first successful paint");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint (CPU submission)");
+    search_latency.report(out,L"Search/filter");insert_latency.report(out,L"Selection/copy/dispatch");
+    idle_gap.report(out,L"Hidden intervals");
+    out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
+       <<L" | Emoji key: "<<(emoji_registered?L"registered":L"reserved/unavailable")<<L"\r\n";
+    out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
+    return out.str();
+}
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN};
+void menu(POINT p){
+    HMENU m=CreatePopupMenu();if(!m)return;
+    AppendMenuW(m,MF_STRING,MENU_OPEN,shown?L"Ocultar":L"Abrir REmoji");
+    AppendMenuW(m,MF_STRING,MENU_STATS,L"Copiar estadísticas de rendimiento");
+    if(shown&&result_count)AppendMenuW(m,MF_STRING,MENU_PIN,remoji_pinned(selected)?L"Desfijar selección":L"Fijar selección");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    auto key=L"Cambiar atajo ("+hotkey_label()+L")";
+    AppendMenuW(m,MF_STRING,MENU_HOTKEY,key.c_str());
+    AppendMenuW(m,MF_STRING|(settings.paste?MF_CHECKED:0),MENU_PASTE,L"Pegar automáticamente al seleccionar");
+    AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,L"Iniciar con Windows");
+    AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,L"Mostrar icono de bandeja");
+    AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,L"Abrir carpeta de configuración");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,MENU_QUIT,L"Salir de REmoji");
+    menu_active=true;SetForegroundWindow(window);
+    UINT cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,p.x,p.y,0,window,nullptr);
+    DestroyMenu(m);menu_active=false;PostMessageW(window,WM_NULL,0,0);
+    switch(cmd){
+    case MENU_OPEN:show_picker();break;
+    case MENU_STATS:{
+        auto report=stats();
+        if(set_clipboard(report.c_str())){if(shown)hide_picker(true);MessageBeep(MB_OK);}
+        else MessageBeep(MB_ICONWARNING);
+        break;}
+    case MENU_PIN:if(!remoji_record(selected,true))++saves_failed;query();break;
+    case MENU_TRAY:
+        if(tray_added&&!custom_registered&&!dot_registered&&!emoji_registered){
+            MessageBoxW(window,L"Configura primero un atajo disponible para poder volver a abrir REmoji.",L"REmoji",MB_OK|MB_ICONWARNING);break;
+        }
+        set_tray(!tray_added);settings.tray=tray_added?1:0;save_settings();break;
+    case MENU_START:
+        if(set_startup(!settings.autostart)){settings.autostart=!settings.autostart;save_settings();}
+        else MessageBoxW(window,L"No se pudo modificar el inicio con Windows.",L"REmoji",MB_OK|MB_ICONWARNING);break;
+    case MENU_HOTKEY:
+        if(!shown)show_picker();
+        capture=true;SetFocus(edit);redraw();break;
+    case MENU_PASTE:settings.paste=!settings.paste;save_settings();break;
+    case MENU_SETTING_FILE:{
+        wchar_t path[32768]{};remoji_settings_path(path,32768);
+        std::wstring dir(path);auto slash=dir.find_last_of(L"\\/");
+        if(slash!=std::wstring::npos){dir.resize(slash);CreateDirectoryW(dir.c_str(),nullptr);ShellExecuteW(window,L"open",dir.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}break;}
+    case MENU_QUIT:DestroyWindow(window);break;
+    default:break;
+    }
+}
+void pin_current(){if(result_count){if(!remoji_record(selected,true))++saves_failed;query();}}
+bool keyboard(WPARAM vk,bool system){
+    if(!shown)return false;
+    bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0, shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+    if(capture){
+        if(vk==VK_ESCAPE){capture=false;redraw();return true;}
+        if(vk==VK_CONTROL||vk==VK_SHIFT||vk==VK_MENU||vk==VK_LWIN||vk==VK_RWIN)return true;
+        UINT mods=(ctrl?MOD_CONTROL:0)|(shift?MOD_SHIFT:0)|
+           ((GetKeyState(VK_MENU)&0x8000)?MOD_ALT:0)|
+           ((GetKeyState(VK_LWIN)&0x8000)||(GetKeyState(VK_RWIN)&0x8000)?MOD_WIN:0);
+        if(!mods){MessageBeep(MB_ICONWARNING);return true;}
+        if(register_custom(mods,UINT(vk))){capture=false;save_settings();redraw();}
+        else MessageBoxW(window,L"Atajo reservado o en uso. Prueba otro.",L"REmoji",MB_ICONWARNING|MB_OK);
+        return true;
+    }
+    if(vk==VK_ESCAPE){hide_picker(true);return true;}
+    if(vk==VK_TAB){set_tab((tab+(shift?4:1))%5);return true;}
+    if(vk==VK_RETURN){select_item(ctrl);return true;}
+    if(vk==VK_F2){pin_current();return true;}
+    if(vk==VK_F10){POINT p{};GetCursorPos(&p);menu(p);return true;}
+    if(vk==VK_UP){move_selection(-int(columns()));return true;}
+    if(vk==VK_DOWN){move_selection(int(columns()));return true;}
+    if(vk==VK_LEFT&&!ctrl){move_selection(-1);return true;}
+    if(vk==VK_RIGHT&&!ctrl){move_selection(1);return true;}
+    if(vk==VK_PRIOR){move_selection(-int(page_size()));return true;}
+    if(vk==VK_NEXT){move_selection(int(page_size()));return true;}
+    (void)system;return false;
+}
+LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+    if(taskbar_created&&msg==taskbar_created){tray_added=false;if(settings.tray)set_tray(true);return 0;}
+    switch(msg){
+    case WM_PAINT:paint();return 0;
+    case WM_ERASEBKGND:return 1;
+    case WM_SIZE:if(rt){RECT r{};GetClientRect(h,&r);if(FAILED(rt->Resize(D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom)))))discard_target();}return 0;
+    case WM_DPICHANGED:{
+        dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
+        SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
+        if(rt)rt->SetDpi(float(dpi),float(dpi));layout_edit();redraw();return 0;}
+    case WM_CTLCOLOREDIT:{
+        HDC dc=reinterpret_cast<HDC>(wp);SetTextColor(dc,RGB(227,240,230));SetBkColor(dc,RGB(27,34,37));
+        return reinterpret_cast<LRESULT>(edit_brush);}
+    case WM_COMMAND:if(reinterpret_cast<HWND>(lp)==edit&&HIWORD(wp)==EN_CHANGE&&!changing&&shown&&!capture)query();return 0;
+    case WM_HOTKEY:show_picker(true);return 0;
+    case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&shown&&!menu_active&&!capture)hide_picker(false);return 0;
+    case WM_LBUTTONDOWN:{
+        float x=GET_X_LPARAM(lp)/scale(),y=GET_Y_LPARAM(lp)/scale();
+        if(y<29&&x>WIDTH-100){POINT p{};GetCursorPos(&p);menu(p);return 0;}
+        if(y>=TAB_TOP&&y<TAB_BOTTOM&&x>=10&&x<WIDTH-10){set_tab(UINT((x-10)/((WIDTH-20)/5)));SetFocus(edit);return 0;}
+        if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=10&&x<WIDTH-10){
+            UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-10)/cell_w());
+            if(offset+n<result_count&&n<page_size()){selected=offset+n;select_item(false);}return 0;}
+        SetFocus(edit);return 0;}
+    case WM_MOUSEWHEEL:{
+        int notches=GET_WHEEL_DELTA_WPARAM(wp)/WHEEL_DELTA;
+        if(notches)move_selection(-notches*int(columns())*2);return 0;}
+    case WM_CONTEXTMENU:{POINT p{};GetCursorPos(&p);menu(p);return 0;}
+    case WM_TRAY:
+        if(lp==WM_LBUTTONUP){show_picker();}
+        else if(lp==WM_RBUTTONUP){POINT p{};GetCursorPos(&p);menu(p);}return 0;
+    case WM_CLOSE:hide_picker(true);return 0;
+    case WM_DESTROY:
+        set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
+        PostQuitMessage(0);return 0;
+    default:return DefWindowProcW(h,msg,wp,lp);
+    }
+}
+} // namespace
+extern "C" int remoji_native_run(){
+    QueryPerformanceFrequency(&frequency);init_tick=tick();
+    // Single instance per interactive session. No background service.
+    HANDLE singleton=CreateMutexW(nullptr,FALSE,L"Local\\REmoji.Native.SingleInstance");
+    if(!singleton)return 1;
+    if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(singleton);return 0;}
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();
+    if(!init_drawing()){MessageBoxW(nullptr,L"Direct2D / DirectWrite initialization failed.",L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
+    app_icon=LoadIconW(nullptr,IDI_APPLICATION);
+    edit_brush=CreateSolidBrush(RGB(27,34,37));
+    taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.lpfnWndProc=wndproc;wc.hInstance=instance;
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=app_icon;wc.hIconSm=app_icon;wc.lpszClassName=CLASS_NAME;
+    if(!RegisterClassExW(&wc)){CloseHandle(singleton);return 3;}
+    window=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,CLASS_NAME,L"REmoji",WS_POPUP|WS_BORDER|WS_CLIPCHILDREN,
+        0,0,int(WIDTH),int(HEIGHT),nullptr,nullptr,instance,nullptr);
+    if(!window){CloseHandle(singleton);return 4;}
+    edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL|WS_TABSTOP,
+        0,0,0,0,window,reinterpret_cast<HMENU>(1),instance,nullptr);
+    if(!edit){DestroyWindow(window);CloseHandle(singleton);return 5;}
+    SendMessageW(edit,EM_LIMITTEXT,255,0);
+    SendMessageW(edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Buscar..."));
+    dpi=GetDpiForWindow(window);if(!dpi)dpi=96;layout_edit();
+    initial_hotkeys();
+    set_tray(settings.tray!=0||(!custom_registered&&!dot_registered&&!emoji_registered));
+    if(!tray_added&&!custom_registered&&!dot_registered&&!emoji_registered){
+        MessageBoxW(window,L"No hay atajos ni bandeja disponibles.",L"REmoji",MB_OK|MB_ICONERROR);DestroyWindow(window);CloseHandle(singleton);return 6;
+    }
+    init_ms=ms(tick()-init_tick);hide_tick=tick();idle_cpu_start=cpu_now();
+    MSG message{};
+    BOOL result;
+    while((result=GetMessageW(&message,nullptr,0,0))>0){
+        if(shown&&(message.hwnd==window||message.hwnd==edit)&&
+          (message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;
+        TranslateMessage(&message);DispatchMessageW(&message);
+    }
+    release(brush);release(rt);release(small);release(regular);release(emoji_font);
+    release(kao_font);release(symbol_font);release(title_font);
+    release(ui_collection);
+    if(font_loader&&dw5)dw5->UnregisterFontFileLoader(font_loader);
+    release(font_loader);release(dw5);release(dw);release(d2d);
+    if(edit_font)DeleteObject(edit_font);if(gdi_font)RemoveFontMemResourceEx(gdi_font);if(edit_brush)DeleteObject(edit_brush);CloseHandle(singleton);
+    return result<0?7:0;
+}
