@@ -31,8 +31,8 @@ performance report and explicit Exit command.
 | Type | Search immediately |
 | Tab / Shift+Tab | Next / previous tab |
 | Arrow keys / Page Up / Page Down | Navigate the grid |
-| Enter / click | Select and paste if possible; keep the picker open |
-| Ctrl+Enter | Copy only |
+| Enter / click | Select, hide and paste if possible |
+| Ctrl+Enter | Copy only and hide |
 | F2 | Pin / unpin |
 | F10 | Open menu |
 | Escape / click outside | Hide picker |
@@ -53,20 +53,14 @@ application and its font still determine how pasted Unicode is displayed.
 The picker opens centered on the current pointer, constrained to that
 monitor's work area at its current DPI.
 
-Selection copies the complete Unicode string to the clipboard and keeps
-the current page open, so the same entry can be selected repeatedly without
-reordering the grid. If opened with a hotkey and automatic paste is enabled,
-REmoji attempts a standard paste into the original window after verifying
-its identity and foreground status. It then attempts to restore the
-picker's focus, using a short one-shot timer (70 ms) for the handoff.
-Click outside the picker, press Escape or use the shortcut to hide it.
-If Windows refuses the focus return, the original target changes, or the
-pointer moves outside during the handoff, the picker may hide rather than
-steal focus. Copy remains available if foreground activation or input
-delivery fails. When opened from the tray, it copies without automatic
-paste. **Each selection replaces the clipboard**; restoring arbitrary
-clipboard formats is not supported. Elevated windows and apps that do not
-accept paste may require manual paste.
+Selection copies the complete Unicode string to the clipboard and hides
+the picker. If the picker
+was opened with a hotkey, the original window regains focus and automatic
+paste is enabled, REmoji attempts a standard paste. Copy remains available if
+foreground restoration or input delivery fails. When opened from the tray,
+it copies without automatic paste. **Selection replaces the clipboard**;
+restoring arbitrary clipboard formats is not part of v0.1.0.
+Elevated windows and apps that do not accept paste may require manual paste.
 
 ## Configuration
 
@@ -196,8 +190,7 @@ internal allocations individually. Compare fresh processes without changing
 the renderer or mixing loader modes; open and hide several times, then
 copy the report via the tray while hidden. Version 0.1.6 also measures
 private resident working set on supported Windows versions (distinct from
-total working set and private commit), and automatic-paste focus handoff
-times, skips, cancellations and failures.
+total working set and private commit); this diagnostic is retained in 0.1.7.
 The report retains a separate stream for
 opens after at least five minutes hidden. Timing does not measure compositor
 presentation, target-app paste completion or disk persistence. No polling
@@ -207,9 +200,7 @@ Manual smoke test after the first Actions build:
 
 1. Run in Windows 11; open using the tray and Ctrl+Shift+F11 (or indicated fallback).
 2. In Notepad and a browser text field activate the fallback shortcut,
-   select a simple emoji repeatedly without reopening, select a joined
-   sequence, click outside to dismiss, and test copy-only. Check focus
-   restoration and that rapid selections target the original document.
+   select a simple emoji and a joined sequence, and test copy-only.
 3. Switch tabs, search in English/Spanish, pin an entry and verify mixed
    used items after restarting.
 4. Test shortcut capture, tray hiding/restoration, start-on-login and Exit.

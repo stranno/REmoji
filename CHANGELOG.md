@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7
+
+- Restore the 0.1.5 close-on-selection behavior and original clipboard/paste
+  and mouse event flow. Remove the repeated-selection focus handoff,
+  one-shot timer and its diagnostics to avoid focus flicker.
+- Keep cursor-centered placement and private resident working-set
+  diagnostics from 0.1.6. Rendering, settings and artwork remain unchanged.
+
 ## 0.1.6
 
 - Keep the picker visible after selection and preserve grid ordering for
