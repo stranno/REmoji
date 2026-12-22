@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- Add an experimental, process-local `--software-target` startup flag to
+  force CPU rendering through Direct2D. Keep the existing automatic,
+  hardware-preferred target as the default. The atlas and UI are unchanged.
+- Report the chosen target policy, creation HRESULT and process-memory
+  snapshots immediately before and after target/brush creation.
+
 ## 1.0.0
 
 First stable release, based on the verified 0.1.7 runtime.

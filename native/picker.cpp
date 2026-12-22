@@ -79,6 +79,10 @@ EmojiMode emoji_mode=EmojiMode::Atlas;
 bool atlas_failed=false, wic_com_initialized=false;
 enum class AtlasLoader { WicDirect, Buffered };
 AtlasLoader atlas_loader=AtlasLoader::WicDirect;
+// Process-local diagnostic: do not alter the renderer or saved settings.
+enum class TargetMode { Automatic, Software };
+TargetMode target_mode=TargetMode::Automatic;
+HRESULT target_last_error=S_OK;
 const wchar_t* last_atlas_loader=L"none";
 UINT64 direct_loads=0, buffered_loads=0, direct_fallbacks=0;
 UINT64 peak_app_staging_bytes=0;
@@ -190,6 +194,7 @@ struct ProcessCountersEx2 {
 };
 static_assert(offsetof(ProcessCountersEx2,private_working_set)==sizeof(PROCESS_MEMORY_COUNTERS_EX));
 MemorySnapshot memory_startup, memory_before_open, memory_after_hide;
+MemorySnapshot memory_target_before, memory_target_after;
 MemorySnapshot memory_atlas_before, memory_atlas_prepared, memory_atlas_staging;
 MemorySnapshot memory_atlas_bitmap, memory_atlas_after;
 MemorySnapshot sample_memory(){
@@ -364,12 +369,19 @@ void paint_atlas_tile(UINT id,float x,float y,float width,float height){
 bool make_target(){
     if(rt)return true;
     RECT r{};GetClientRect(window,&r);
-    auto props=D2D1::RenderTargetProperties();
+    auto props=D2D1::RenderTargetProperties(target_mode==TargetMode::Software
+        ?D2D1_RENDER_TARGET_TYPE_SOFTWARE:D2D1_RENDER_TARGET_TYPE_DEFAULT);
     props.dpiX=float(dpi);props.dpiY=float(dpi);
-    if(FAILED(d2d->CreateHwndRenderTarget(props,D2D1::HwndRenderTargetProperties(window,
-       D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom))),&rt)))return false;
-    if(FAILED(rt->CreateSolidColorBrush(color(0xffffff),&brush))){discard_target();return false;}
-    return true;
+    memory_target_before=sample_memory();
+    target_last_error=d2d->CreateHwndRenderTarget(props,D2D1::HwndRenderTargetProperties(window,
+        D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom))),&rt);
+    if(SUCCEEDED(target_last_error))
+        target_last_error=rt->CreateSolidColorBrush(color(0xffffff),&brush);
+    // Never switch target types silently: a failed software target must not
+    // be counted as a successful comparison with the automatic target.
+    if(FAILED(target_last_error))discard_target();
+    memory_target_after=sample_memory();
+    return SUCCEEDED(target_last_error);
 }
 void layout_edit(){
     if(!edit||(edit_font&&edit_dpi==dpi))return;
@@ -510,7 +522,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.0",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.1",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -702,12 +714,14 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.0 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.1 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
     out<<L"UI font: "<<ui_family<<L" | app icon: "<<(owns_app_icon?L"Fluent Flat":L"system fallback")<<L"\r\n";
     out<<L"Emoji renderer: "<<mode_name()<<L" | mode changes: "<<mode_changes<<L"\r\n";
+    out<<L"D2D render target mode: "<<(target_mode==TargetMode::Software?L"Software (forced)":L"Automatic (hardware preferred)")
+       <<L" | last creation HRESULT=0x"<<std::hex<<uint32_t(target_last_error)<<std::dec<<L"\r\n";
     out<<L"DPI: "<<dpi<<L" | entries: "<<remoji_catalog_count()<<L" | total uptime: "<<ms(tick()-init_tick)/1000<<L" s\r\n";
     const auto current_memory=sample_memory();
     if(current_memory.valid){
@@ -736,6 +750,8 @@ std::wstring stats(){
     opens_by_resource_state[3].report(out,L"Open / other renderer");
     page_ready.report(out,L"View change to fully painted page");open_after_long_idle.report(out,L"Open after >=5 min hidden");paint_latency.report(out,L"Paint total (excluding target creation)");
     target_creation.report(out,L"Render target creation");
+    print_memory(out,L"Render target memory before creation",memory_target_before);
+    print_memory(out,L"Render target memory after creation",memory_target_after);
     paint_first.report(out,L"First paint after opening");
     paint_followup.report(out,L"Subsequent paints");
     paint_commands.report(out,L"Paint command generation (excluding atlas load)");
@@ -980,6 +996,7 @@ extern "C" int remoji_native_run(){
             else if(wcscmp(argv[i],L"--mono")==0)emoji_mode=EmojiMode::Monochrome;
             else if(wcscmp(argv[i],L"--direct-color")==0)emoji_mode=EmojiMode::Direct;
             else if(wcscmp(argv[i],L"--buffered-atlas")==0)atlas_loader=AtlasLoader::Buffered;
+            else if(wcscmp(argv[i],L"--software-target")==0)target_mode=TargetMode::Software;
         }
         LocalFree(argv);
     }
