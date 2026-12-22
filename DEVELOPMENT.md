@@ -73,30 +73,31 @@ startup option. Exit REmoji before selecting any of these session flags:
 
 ### Direct2D target comparison
 
-The diagnostic `--software-target` flag forces a software Direct2D HWND
-render target. It leaves artwork, atlas loading, settings, and resource
-retention unchanged. Without this flag Direct2D selects its default
-target (hardware preferred, not guaranteed). No automatic fallback to a
-different target type is added for the forced-software experiment.
+Since 1.0.2 the default is a software Direct2D HWND render target. It
+leaves artwork, atlas loading, settings, and resource retention unchanged.
+Use `--automatic-target` to restore Direct2D's automatic target selection
+(hardware preferred, not guaranteed). `--software-target` remains an
+explicit way to select software. If both are given, the last flag wins.
 
 Compare two fresh processes, exiting through the tray between runs:
 
 ```powershell
-.\remoji.exe
+.\remoji.exe --automatic-target
 .\remoji.exe --software-target
 ```
 
 Open each using the same hotkey, scroll the same pages and reopen several
-times, then collect statistics after at least five minutes hidden.
+times, then collect statistics after approximately five minutes hidden.
 Keep the same DPI, atlas renderer and Direct WIC loader. Compare private
 resident working set, private commit, cold/warm opens, paint and EndDraw,
 and responsiveness during scrolling. Target creation snapshots include the
 initial brush and reflect process totals, not exclusive driver allocations.
 The target creation timing includes the two memory queries. The requested
-policy is reported separately from the emoji renderer. A failed forced
-target remains a visible rendering failure, not a successful hardware
-fallback. The flag is not saved and requires a fresh process (a second
-instance otherwise opens the existing picker).
+policy is reported separately from the emoji renderer. A failed software
+target displays an instruction to restart with `--automatic-target`;
+no target type is silently substituted. The flags are not saved and require
+a fresh process (a second instance otherwise opens the existing picker).
+Normal autostart uses the software default.
 
 ## Diagnostics and manual tests
 

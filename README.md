@@ -26,10 +26,11 @@ Extract the complete archive to a directory of your choice and run
 The program runs in the notification area.
 
 The official release ZIP is accompanied by a SHA-256 checksum. To compare it
-with the downloaded file (PowerShell 5.1 or later):
+with the downloaded file (PowerShell 5.1 or later; substitute the actual
+ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.2-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -129,23 +130,35 @@ opens the menu and allows you to exit.
 
 ## Performance
 
-Representative Windows 11 x64 results from the tested 0.1.7 build
-(Ryzen 5 5500U, 12 logical processors, integrated Radeon graphics, 96 DPI;
-same runtime implementation as 1.0.0):
+Direct2D software rendering is the default from 1.0.2. The embedded
+color artwork and text-rendering code are unchanged. If needed for compatibility,
+exit REmoji and run `remoji.exe --automatic-target` to select the previous
+automatic (hardware-preferred) render target for that process.
 
-| Metric | Observed |
-| --- | ---: |
-| Executable size (approx.) | 3 MB |
-| Initialization | 21.96 ms |
-| Private resident memory before first open | 3.06 MiB |
-| Private resident memory after use (hidden) | 23.62 MiB |
-| Total working set after use (hidden) | 49.99 MiB |
-| Private commit after use (hidden) | 43.59 MiB |
-| First opening | 119.04 ms |
-| Reopening, atlas retained (6 samples) | 14.68 ms mean |
-| Reopening P95 | 15.90 ms |
-| Search/filter (9 samples) | 0.16 ms mean |
-| Selection/copy/dispatch (6 samples) | 6.30 ms mean |
+Representative comparison from the tested 1.0.1 build on Windows 11 x64
+(Ryzen 5 5500U, 12 logical processors, integrated Radeon graphics, 96 DPI).
+Both runs used the embedded color atlas and Direct WIC loader, with 11
+openings and approximately five minutes of runtime including idle time:
+
+| Metric | Automatic | Software (1.0.2 default) |
+| --- | ---: | ---: |
+| Initialization | 24.75 ms | 23.18 ms |
+| Private resident memory before first open | 3.08 MiB | 3.07 MiB |
+| Private resident memory at report (hidden) | 39.29 MiB | 26.76 MiB |
+| Total working set at report (hidden) | 67.93 MiB | 52.65 MiB |
+| Private commit at report (hidden) | 44.46 MiB | 32.30 MiB |
+| First opening | 113.24 ms | 74.39 ms |
+| Reopening, atlas retained (10 samples, mean) | 13.86 ms | 13.85 ms |
+| View change to fully painted page (median) | 12.91 ms | 1.85 ms |
+| Paint total, excluding target creation (median) | 12.67 ms | 1.67 ms |
+| Search/filter (mean) | 0.21 ms | 0.19 ms |
+| Selection/copy/dispatch (mean) | 6.22 ms | 6.06 ms |
+
+In the tested 0.1.7 build the executable was approximately 3 MB.
+The render-target change does not add artwork or external dependencies.
+The software path was selected because it reduced memory and CPU-side
+paint latency on the tested machine. Hardware, driver and workload
+differences can change the outcome.
 
 These are measured examples, not guarantees. Private working set is physical
 memory private to the process; total working set includes shared resident

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.2
+
+- Use the Direct2D software render target by default, based on the 1.0.1
+  comparison on a Ryzen 5 5500U with integrated Radeon graphics. The forced
+  software target reduced private resident memory after approximately five
+  minutes from 39.29 MiB to 26.76 MiB, retained the same warm-opening
+  latency and reduced median page-change CPU-side latency from 12.91 ms
+  to 1.85 ms.
+- Keep the previous automatic, hardware-preferred policy available through
+  `--automatic-target` for compatibility and diagnostics. Keep
+  `--software-target` as an explicit override. Neither flag is persisted.
+- Keep the identical artwork, atlas, Direct WIC loader, UI and settings.
+  Retain the detailed memory and performance diagnostics.
+
 ## 1.0.1
 
 - Add an experimental, process-local `--software-target` startup flag to

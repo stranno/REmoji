@@ -79,9 +79,10 @@ EmojiMode emoji_mode=EmojiMode::Atlas;
 bool atlas_failed=false, wic_com_initialized=false;
 enum class AtlasLoader { WicDirect, Buffered };
 AtlasLoader atlas_loader=AtlasLoader::WicDirect;
-// Process-local diagnostic: do not alter the renderer or saved settings.
+// Software avoids the extra target/atlas allocation observed with the
+// automatic target. The override is process-local; settings stay unchanged.
 enum class TargetMode { Automatic, Software };
-TargetMode target_mode=TargetMode::Automatic;
+TargetMode target_mode=TargetMode::Software;
 HRESULT target_last_error=S_OK;
 const wchar_t* last_atlas_loader=L"none";
 UINT64 direct_loads=0, buffered_loads=0, direct_fallbacks=0;
@@ -503,7 +504,10 @@ void paint(){
         PAINTSTRUCT p{};HDC dc=BeginPaint(window,&p);
         RECT r{};GetClientRect(window,&r);
         FillRect(dc,&r,reinterpret_cast<HBRUSH>(COLOR_WINDOW+1));
-        DrawTextW(dc,L"Direct2D is unavailable. Reopen REmoji or update the display driver.",-1,&r,DT_CENTER|DT_WORDBREAK);
+        const wchar_t* message=target_mode==TargetMode::Software
+            ?L"Direct2D software target unavailable. Exit REmoji and restart with --automatic-target."
+            :L"Direct2D is unavailable. Reopen REmoji or update the display driver.";
+        DrawTextW(dc,message,-1,&r,DT_CENTER|DT_WORDBREAK);
         EndPaint(window,&p);
         return;
     }
@@ -522,7 +526,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.1",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.2",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -714,7 +718,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.1 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.2 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -997,6 +1001,7 @@ extern "C" int remoji_native_run(){
             else if(wcscmp(argv[i],L"--direct-color")==0)emoji_mode=EmojiMode::Direct;
             else if(wcscmp(argv[i],L"--buffered-atlas")==0)atlas_loader=AtlasLoader::Buffered;
             else if(wcscmp(argv[i],L"--software-target")==0)target_mode=TargetMode::Software;
+            else if(wcscmp(argv[i],L"--automatic-target")==0)target_mode=TargetMode::Automatic;
         }
         LocalFree(argv);
     }
