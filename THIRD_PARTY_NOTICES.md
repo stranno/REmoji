@@ -25,10 +25,10 @@ Smirking face (U+1F60F) application icon come from this pinned revision:
 https://github.com/microsoft/fluentui-emoji/tree/1ffb34c752ecf5d402f04cfb4b392c77f57c54bc
 
 The Flat SVGs are rasterized and resized to 30 × 30 pixels, then arranged in
-a transparent PNG atlas. The compact atlas experiment also packages those
-same tiles in independent lossless PNG strips. The icon is rasterized to nine sizes (16–256 px)
+a transparent build-time PNG atlas. The release packages those same tiles
+in independent lossless PNG strips. The icon is rasterized to nine sizes (16–256 px)
 and embedded as a Windows icon resource. The MIT notice is included in
-the generated PNG and distributed as assets/FLUENT-LICENSE.txt.
+the build-time PNG and distributed as assets/FLUENT-LICENSE.txt.
 
 ## Twemoji — CC BY 4.0 (graphics)
 
@@ -42,8 +42,8 @@ Twemoji JavaScript library.
 
 Exact Unicode matches missing from Fluent use Twemoji. The SVGs are
 rasterized, resized and arranged into the same atlas; the source map
-identifies contributions from each collection in both atlas layouts. Attribution is included in
-the generated PNG and distribution notices.
+identifies contributions from each collection in the compact atlas. Attribution
+is included in the build-time PNG and distribution notices.
 
 ## PxPlus IBM VGA8 — CC BY-SA 4.0
 

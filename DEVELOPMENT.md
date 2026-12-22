@@ -44,40 +44,26 @@ upstream checkouts:
 python tools/build_emoji_atlas.py --fluent path/to/fluentui-emoji --twemoji path/to/twemoji
 ```
 
-The generated files are `assets/emoji-atlas.png`, `emoji-atlas.pages`, `emoji-atlas.map`,
-`emoji-atlas.catalog.tsv`, `remoji.ico` and upstream artwork license notices.
-The build verifies map size, ordering, source values and PNG dimensions.
+The generator produces `assets/emoji-atlas.pages`,
+`emoji-atlas.map`, `emoji-atlas.catalog.tsv`, `remoji.ico` and upstream
+artwork license notices. It also writes `emoji-atlas.png` as a build-time
+reference image for inspection/tests; the PNG is no longer transferred to
+the Windows build or embedded in the executable. The build verifies map
+size, catalog ordering, source values, page offsets and PNG strip dimensions.
 Coverage must be at least 97% overall and 50% Fluent; the tested 15.1 atlas
 covers all 3,782 entries (3,145 Fluent Flat, 637 Twemoji).
+Regenerate assets with the current generator if updating a local checkout
+with an older full-atlas-only asset set. A build with no atlas assets
+uses monochrome system-font fallback.
 
+### Compact atlas
+
+Since 1.0.4, the compact atlas is the only embedded artwork format.
 Each 32 × 32 tile contains 30 × 30 artwork plus a transparent border.
-The 2048 × 1920 image is 15 MiB in premultiplied BGRA, compressed to about
-2.26 MiB in the executable in the tested build. WIC decodes the atlas on
-first use; Direct2D creates a bitmap directly from the WIC converter and
-releases the temporary source objects. No application-owned full-size
-staging buffer is needed in the default loader. WIC and Direct2D may still
-allocate their own internal buffers. Later draws use indexed rectangles.
-The atlas/target persist while hidden, unless device loss or a change of
-renderer requires rebuilding. Missing sprites use monochrome system fonts.
-
-The menu provides atlas, monochrome and direct system color modes. The
-previous buffered route remains a compatibility fallback and a diagnostic
-startup option. Exit REmoji before selecting any of these session flags:
-
-```powershell
-.\remoji.exe --show
-.\remoji.exe --buffered-atlas --show
-.\remoji.exe --mono --show
-.\remoji.exe --direct-color --show
-```
-
-### Compact atlas experiment
-
-The experimental `--compact-atlas` flag keeps the same original 32 × 32
-tiles and their transparent borders. The artwork job packages independent
-256 × 32 PNG strips of eight consecutive catalog tiles in an indexed
-`RMP1` file. No color quantization, resizing or runtime SVG rendering is
-involved. The generator test reconstructs the source image byte-for-byte.
+The artwork job packages independent 256 × 32 PNG strips of eight
+consecutive catalog tiles in an indexed `RMP1` file. No color
+quantization, resizing or runtime SVG rendering is involved. The
+generator test reconstructs the source image byte-for-byte.
 
 The app reserves a single 512 × 768 PBGRA Direct2D bitmap (1.5 MiB).
 It holds 48 strips (384 tiles); every visible page has at most 40 entries.
@@ -86,29 +72,29 @@ eviction. A missing block is decoded through WIC into a 32 KiB temporary
 buffer, copied to its texture slot, and only then made available to draw.
 A complete page is submitted at once; no incremental redraw timer.
 The bitmap is retained while hidden and released with the target or when
-switching emoji mode. Device loss resets its slot mapping.
+switching emoji mode. Device loss resets its slot mapping and retries.
+Other atlas errors fall back to monochrome for the complete page and
+record an HRESULT; selecting atlas mode from the menu retries the load.
+Missing individual sprites use monochrome system fonts.
 
-The ordinary full atlas remains the default. Both encoded assets are
-embedded in this comparison build, so the executable is larger; the
-unselected encoded asset is not decoded. If the compact path fails,
-record the HRESULT and revert to the full atlas until the process exits.
-A build without the optional compact pack can also use the full atlas.
-`--buffered-atlas` controls the full-atlas loader only.
-
-Compare fresh instances using the software target:
+The old 15 MiB full bitmap, PNG and buffered loader are removed from the
+runtime. The legacy `--compact-atlas` flag is no longer needed (it is
+harmless because compact is now the default); `--buffered-atlas` has no
+effect. The menu provides atlas, monochrome and direct system color modes.
+Exit REmoji before selecting any of these session flags:
 
 ```powershell
-.\remoji.exe
-.\remoji.exe --compact-atlas
+.\remoji.exe --show
+.\remoji.exe --mono --show
+.\remoji.exe --direct-color --show
 ```
 
-Open using the same hotkey, scroll the same range, try a dispersed search
-and the frequently used tab, and collect hidden-state statistics after
-five minutes. Check the reported requested/active layout, private working
-set, commit, warm open and page latency, cache misses and compact
-preparation time. The 1.5 MiB texture and 32 KiB staging figures are
-logical application-side sizes; actual process and driver allocations
-may be larger. No Windows benchmark for this mode is claimed yet.
+The measured 1.0.3 compact run used 13.47 MiB private resident memory
+after 25 seconds, with 365 paints and no failures. The previous 1.0.2 full
+atlas used 26.70 MiB after 12 minutes. These runs differ in duration and
+activity. The 1.5 MiB texture and 32 KiB staging figures are logical
+application-side sizes; actual process and driver allocations may be
+larger.
 
 ### Direct2D target comparison
 
@@ -127,7 +113,7 @@ Compare two fresh processes, exiting through the tray between runs:
 
 Open each using the same hotkey, scroll the same pages and reopen several
 times, then collect statistics after approximately five minutes hidden.
-Keep the same DPI, atlas renderer and Direct WIC loader. Compare private
+Keep the same DPI and compact atlas renderer. Compare private
 resident working set, private commit, cold/warm opens, paint and EndDraw,
 and responsiveness during scrolling. Target creation snapshots include the
 initial brush and reflect process totals, not exclusive driver allocations.
@@ -147,7 +133,7 @@ per-tab metrics, atlas creation and decode/upload, explicit staging memory,
 private resident memory (when supported), and search/clipboard dispatch.
 The first paint includes needed atlas loading; command generation excludes
 it. There is a dedicated stream for openings after five minutes hidden.
-Compare results from fresh processes with the same renderer, DPI and loader.
+Compare results from fresh processes with the same renderer and DPI.
 Do not infer monitor presentation time, app-internal paste processing time
 or disk latency from these metrics. Hidden CPU samples can include the
 usage save after a selection.
@@ -170,11 +156,12 @@ Before publishing, test on Windows 11:
 
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
-and push an annotated tag matching the version. For 1.0.0:
+and push an annotated tag matching the version after the branch build and
+manual smoke test pass. For 1.0.4:
 
 ```powershell
-git tag -a v1.0.0 -m "REmoji 1.0.0"
-git push origin v1.0.0
+git tag -a v1.0.4 -m "REmoji 1.0.4"
+git push origin v1.0.4
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.

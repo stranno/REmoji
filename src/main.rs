@@ -195,11 +195,6 @@ fn write_utf16(s: &str, out: *mut u16, cap: u32) -> u32 {
     if !len.is_null() { unsafe { *len = FONT.len() as u32; } }
     FONT.as_ptr()
 }
-#[no_mangle] extern "C" fn remoji_atlas_data(len: *mut u32) -> *const u8 {
-    static DATA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.png"));
-    if !len.is_null() { unsafe { *len = DATA.len() as u32; } }
-    DATA.as_ptr()
-}
 static ATLAS_PAGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.pages"));
 
 fn atlas_page(data: &[u8], block: u32) -> Option<&[u8]> {

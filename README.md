@@ -30,7 +30,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.3-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.4-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -130,43 +130,47 @@ opens the menu and allows you to exit.
 
 ## Performance
 
-Direct2D software rendering is the default from 1.0.2. The embedded
-color artwork and text-rendering code are unchanged. If needed for compatibility,
-exit REmoji and run `remoji.exe --automatic-target` to select the previous
-automatic (hardware-preferred) render target for that process.
+REmoji uses a software Direct2D render target by default, with a bounded
+1.5 MiB texture containing 48 lossless strips of eight tiles each. Only
+the blocks needed for the visible page are decoded before drawing; the
+entire page is submitted at once. All 3,782 color emoji remain available
+with unchanged artwork. The release embeds only the compact artwork pack.
 
-Representative comparison from the tested 1.0.1 build on Windows 11 x64
-(Ryzen 5 5500U, 12 logical processors, integrated Radeon graphics, 96 DPI).
-Both runs used the embedded color atlas and Direct WIC loader, with 11
-openings and approximately five minutes of runtime including idle time:
+If needed for compatibility, exit REmoji and run
+`remoji.exe --automatic-target` to select the hardware-preferred
+Direct2D policy for the new process. Monochrome and direct system
+color rendering also remain available.
 
-| Metric | Automatic | Software (1.0.2 default) |
-| --- | ---: | ---: |
-| Initialization | 24.75 ms | 23.18 ms |
-| Private resident memory before first open | 3.08 MiB | 3.07 MiB |
-| Private resident memory at report (hidden) | 39.29 MiB | 26.76 MiB |
-| Total working set at report (hidden) | 67.93 MiB | 52.65 MiB |
-| Private commit at report (hidden) | 44.46 MiB | 32.30 MiB |
-| First opening | 113.24 ms | 74.39 ms |
-| Reopening, atlas retained (10 samples, mean) | 13.86 ms | 13.85 ms |
-| View change to fully painted page (median) | 12.91 ms | 1.85 ms |
-| Paint total, excluding target creation (median) | 12.67 ms | 1.67 ms |
-| Search/filter (mean) | 0.21 ms | 0.19 ms |
-| Selection/copy/dispatch (mean) | 6.22 ms | 6.06 ms |
+Representative Windows 11 x64 measurements on a Ryzen 5 5500U
+with integrated Radeon graphics and 96 DPI:
 
-In the tested 0.1.7 build the executable was approximately 3 MB.
-The render-target change does not add artwork or external dependencies.
-The software path was selected because it reduced memory and CPU-side
-paint latency on the tested machine. Hardware, driver and workload
-differences can change the outcome.
+| Metric | 1.0.1 automatic/full | 1.0.2 software/full | 1.0.3 software/compact |
+| --- | ---: | ---: | ---: |
+| Initialization | 24.75 ms | 25.00 ms | 22.32 ms |
+| Private resident memory before first open | 3.08 MiB | 3.06 MiB | 3.06 MiB |
+| Private resident memory at report (hidden) | 39.29 MiB | 26.70 MiB | 13.47 MiB |
+| Total working set at report (hidden) | 67.93 MiB | 52.47 MiB | 38.77 MiB |
+| Private commit at report (hidden) | 44.46 MiB | 32.40 MiB | 19.63 MiB |
+| First opening | 113.24 ms | 83.66 ms | 51.21 ms |
+| Reopening, atlas retained (mean) | 13.86 ms | 12.26 ms | Not measured |
+| View change to fully painted page (median) | 12.91 ms | 1.77 ms | 2.38 ms |
+| View change to fully painted page (P95) | 13.93 ms | 2.87 ms | 3.28 ms |
+| Paint total, excluding target creation (median) | 12.67 ms | 1.63 ms | 2.25 ms |
+| Search/filter (mean) | 0.21 ms | 0.14 ms | 0.11 ms |
 
-Version 1.0.3 also includes an opt-in experimental compact atlas:
-exit REmoji and run `remoji.exe --compact-atlas` to test a 1.5 MiB
-texture cache in place of the 15 MiB full atlas. It loads lossless strips
-before drawing each complete page. The default retains the full atlas
-until the new route is benchmarked. Both encoded artwork formats are
-included for comparison, so this build's executable is larger.
-See [development notes](DEVELOPMENT.md#compact-atlas-experiment).
+The full-atlas runs lasted roughly six and twelve minutes respectively
+(11 and 8 openings). The compact run lasted 25 seconds with one opening,
+365 paints and 1,379 lossless strip decodes. Compact page preparation
+averaged 0.70 ms. No artwork failures or monochrome fallbacks occurred in
+the compact run. These are different workloads; longer-duration compact
+memory stability and warm-opening latency still need measurement.
+Version 1.0.4 adopts the tested compact rendering path.
+
+The original full compressed PNG occupied 2,374,501 bytes and the compact
+artwork pack 2,711,326 bytes. Removing the duplicate full PNG from the
+experimental build keeps the executable small. The 1.5 MiB texture and
+32 KiB temporary decode buffer are logical allocation sizes; actual
+process and driver memory may be larger.
 
 These are measured examples, not guarantees. Private working set is physical
 memory private to the process; total working set includes shared resident

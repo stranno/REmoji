@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.4
+
+- Adopt the validated compact atlas as the default and sole embedded color
+  artwork format. The 1.0.3 compact test on Windows 11 (Ryzen 5 5500U)
+  recorded 13.47 MiB private resident memory, 51.21 ms first opening,
+  2.38 ms median page-change latency and no atlas failures across 365 paints.
+  The compact run was short (25 seconds); longer idle memory and warm opens
+  remain to be measured with this release.
+- Keep the 1.5 MiB texture, 48-block cache, 32 KiB decode buffer, original
+  artwork and whole-page synchronous rendering. Remove the duplicate
+  2.26 MiB compressed full atlas, old full-atlas loaders and obsolete
+  benchmark fields. No special startup flag is needed.
+- Keep software Direct2D by default, the automatic target compatibility
+  flag and system-font color/monochrome alternatives. On atlas errors,
+  show monochrome instead of an incomplete page; recover from target loss
+  by recreating the cache.
+- Keep the compact diagnostics, source validation, artwork attribution and
+  automatic tagged release ZIP / SHA-256 workflow. Update the documented
+  benchmarks and release instructions.
+
 ## 1.0.3
 
 - Add an experimental `--compact-atlas` mode with independently compressed
