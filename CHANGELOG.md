@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.3
+
+- Add an experimental `--compact-atlas` mode with independently compressed
+  lossless strips of eight original tiles. Decode only the blocks needed
+  by the visible page, synchronously before drawing.
+- Replace the 15 MiB full bitmap in that mode with a bounded 1.5 MiB
+  (512 × 768) texture containing 48 blocks, plus a 32 KiB temporary decode
+  buffer. Protect all blocks needed for the current page from eviction.
+- Retain the full PNG and default 1.0.2 renderer for direct comparison.
+  A compact load failure falls back to the full atlas for the session
+  and is recorded in statistics. The comparison build embeds both assets,
+  increasing executable size until the winning format is selected.
+- Include counters for compact texture capacity, cache hits/misses/evictions,
+  decode/upload and complete-page preparation. Add pack validation and
+  lossless round-trip tests.
+
 ## 1.0.2
 
 - Use the Direct2D software render target by default, based on the 1.0.1

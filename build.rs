@@ -1,3 +1,24 @@
+fn validate_pages(pages: &[u8], count: usize) {
+    assert!(pages.len() >= 12 && &pages[..4] == b"RMP1", "invalid compact atlas header");
+    let read = |at: usize| u32::from_le_bytes(pages[at..at + 4].try_into().unwrap()) as usize;
+    let blocks = read(4);
+    assert_eq!(blocks, (count + 7) / 8, "incorrect compact block count");
+    let header = 8 + (blocks + 1) * 4;
+    assert!(pages.len() >= header);
+    assert_eq!(read(8), header);
+    assert_eq!(read(8 + blocks * 4), pages.len());
+    for block in 0..blocks {
+        let start = read(8 + block * 4);
+        let end = read(12 + block * 4);
+        assert!(start >= header && start <= end && end <= pages.len() && end - start >= 24,
+            "invalid compact block offsets");
+        let png = &pages[start..end];
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 256);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 32);
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/picker.cpp");
     println!("cargo:rerun-if-changed=assets/PxPlus_IBM_VGA8.ttf");
@@ -15,11 +36,12 @@ fn main() {
     let out = dst.parent().unwrap();
     let png = std::path::Path::new("assets/emoji-atlas.png");
     let map = std::path::Path::new("assets/emoji-atlas.map");
+    let pages = std::path::Path::new("assets/emoji-atlas.pages");
     let catalog = std::path::Path::new("assets/emoji-atlas.catalog.tsv");
-    for path in [png, map, catalog, std::path::Path::new("data/emoji.tsv")] {
+    for path in [png, map, pages, catalog, std::path::Path::new("data/emoji.tsv")] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    if png.exists() || map.exists() || catalog.exists() {
+    if png.exists() || map.exists() || catalog.exists() || pages.exists() {
         let catalog_bytes = std::fs::read("data/emoji.tsv").expect("read catalog");
         let matches = std::fs::read(catalog).expect("missing atlas catalog snapshot");
         // Compare records, not Windows vs Unix line endings.
@@ -38,8 +60,17 @@ fn main() {
         assert_eq!(height, ((count + 63) / 64 * 32) as u32);
         std::fs::write(out.join("emoji-atlas.png"), bitmap).expect("embed atlas");
         std::fs::write(out.join("emoji-atlas.map"), sources).expect("embed source map");
+        let compact = if pages.is_file() {
+            let bytes = std::fs::read(pages).expect("read compact atlas");
+            validate_pages(&bytes, count);
+            bytes
+        } else {
+            println!("cargo:warning=No compact atlas; experimental mode unavailable");
+            Vec::new()
+        };
+        std::fs::write(out.join("emoji-atlas.pages"), compact).expect("embed compact pages");
     } else {
-        for name in ["emoji-atlas.png", "emoji-atlas.map"] {
+        for name in ["emoji-atlas.png", "emoji-atlas.map", "emoji-atlas.pages"] {
             std::fs::write(out.join(name), b"").expect("create empty atlas placeholder");
         }
         println!("cargo:warning=No generated emoji atlas; using monochrome fallback");

@@ -28,6 +28,8 @@ extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
     const uint8_t* remoji_atlas_data(uint32_t*);
+    const uint8_t* remoji_atlas_page(uint32_t,uint32_t*);
+    uint32_t remoji_atlas_pages_size();
     const uint8_t* remoji_atlas_sources(uint32_t*);
     uint32_t remoji_item_id(uint32_t);
     void remoji_query(uint32_t, const wchar_t*, uint32_t);
@@ -45,6 +47,14 @@ namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_REOPEN = WM_APP + 2;
 constexpr UINT ATLAS_COLS=64, ATLAS_TILE=32;
+// 48 slots of 8 tiles each = 1.5 MiB, enough to protect every block
+// referenced by even a completely scattered 40-cell visible page.
+constexpr UINT BLOCK_TILES=8, BLOCK_WIDTH=BLOCK_TILES*ATLAS_TILE;
+constexpr UINT BLOCK_COLS=2, BLOCK_SLOTS=48;
+constexpr UINT COMPACT_WIDTH=BLOCK_WIDTH*BLOCK_COLS, COMPACT_HEIGHT=ATLAS_TILE*(BLOCK_SLOTS/BLOCK_COLS);
+constexpr UINT BLOCK_BYTES=BLOCK_WIDTH*ATLAS_TILE*4;
+constexpr UINT NO_BLOCK=UINT(-1);
+static_assert(ATLAS_COLS%BLOCK_TILES==0&&BLOCK_SLOTS%BLOCK_COLS==0);
 constexpr float EMOJI_DIP=32.f;
 constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
 constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
@@ -71,6 +81,7 @@ int wheel_remainder=0;
 UINT64 view_revision=0;
 struct PageCell { wchar_t value[256]{}; UINT kind=0, id=UINT(-1); bool pinned=false; };
 std::array<PageCell,40> page_cells{};
+static_assert(BLOCK_SLOTS>=std::tuple_size<decltype(page_cells)>::value);
 UINT64 page_revision=UINT64(-1);
 UINT page_offset=0, page_count=0;
 UINT64 page_cache_hits=0, page_cache_misses=0;
@@ -97,6 +108,12 @@ HRESULT atlas_last_error=S_OK;
 UINT atlas_width=0,atlas_height=0;
 IWICImagingFactory* wic_factory=nullptr;
 ID2D1Bitmap* emoji_atlas=nullptr;
+bool compact_requested=false,compact_active=false,compact_disabled=false;
+struct BlockSlot {UINT block=NO_BLOCK;UINT64 used=0;};
+std::array<BlockSlot,BLOCK_SLOTS> block_slots{};
+UINT64 block_clock=0,block_hits=0,block_misses=0,block_uploads=0,block_evictions=0;
+UINT64 compact_failures=0;
+HRESULT compact_last_error=S_OK;
 UINT64 opens=0, searches=0, inserts=0, pastes=0, copies=0, failures=0, saves_failed=0;
 UINT64 init_tick=0, first_draw_tick=0, hide_tick=0, idle_cpu_start=0, idle_sample_ticks=0, idle_cpu_ticks=0;
 double init_ms=0;
@@ -177,6 +194,7 @@ Samples open_latency,paint_latency,search_latency,insert_latency,idle_gap,open_a
 double last_idle_ms=0;
 Samples paint_first,paint_followup,paint_commands,paint_enddraw,target_creation;
 Samples atlas_setup_time,atlas_direct_time,atlas_decode_time,atlas_upload_time,atlas_creation_time,page_ready,open_ready;
+Samples compact_texture_time,compact_prepare_time,compact_decode_time,compact_upload_time,compact_block_time;
 std::array<Samples,5> paint_by_tab;
 std::array<Samples,4> opens_by_resource_state;
 struct MemorySnapshot {
@@ -254,6 +272,7 @@ bool init_drawing(){
 }
 void release_atlas(){
     release(emoji_atlas);atlas_width=atlas_height=0;
+    block_slots={};block_clock=0;compact_active=false;
 }
 void discard_target(){release_atlas();release(brush);release(rt);}
 bool use_atlas(){return emoji_mode==EmojiMode::Atlas&&!atlas_failed;}
@@ -295,6 +314,18 @@ HRESULT create_buffered_atlas(IWICFormatConverter*& converter, IWICBitmapFrameDe
     if(SUCCEEDED(hr)){++buffered_loads;last_atlas_loader=L"Buffered";}
     return hr;
 }
+HRESULT ensure_wic_factory(){
+    if(wic_factory)return S_OK;
+    HRESULT hr=S_OK;
+    if(!wic_com_initialized){
+        hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        if(SUCCEEDED(hr))wic_com_initialized=true;
+        else if(hr==RPC_E_CHANGED_MODE)hr=S_OK;
+    }
+    if(SUCCEEDED(hr))hr=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&wic_factory));
+    return hr;
+}
 bool ensure_atlas(){
     if(emoji_atlas)return true;
     if(!rt||!use_atlas())return false;
@@ -305,15 +336,7 @@ bool ensure_atlas(){
     if(!length||!count){atlas_error(E_FAIL);return false;}
     memory_atlas_before=sample_memory();
     memory_atlas_prepared={};memory_atlas_staging={};memory_atlas_bitmap={};memory_atlas_after={};
-    if(!wic_factory){
-        if(!wic_com_initialized){
-            hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
-            if(SUCCEEDED(hr))wic_com_initialized=true;
-            else if(hr==RPC_E_CHANGED_MODE)hr=S_OK;
-        }
-        if(SUCCEEDED(hr))hr=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&wic_factory));
-    }
+    hr=ensure_wic_factory();
     IWICStream* stream=nullptr;IWICBitmapDecoder* decoder=nullptr;
     IWICBitmapFrameDecode* frame=nullptr;IWICFormatConverter* converter=nullptr;
     UINT width=0,height=0;
@@ -357,11 +380,139 @@ bool ensure_atlas(){
     atlas_width=width;atlas_height=height;++atlas_loads;atlas_last_error=S_OK;
     return true;
 }
+UINT compact_slot(UINT block){
+    for(UINT i=0;i<BLOCK_SLOTS;i++)if(block_slots[i].block==block)return i;
+    return NO_BLOCK;
+}
+HRESULT create_compact_atlas(){
+    if(compact_active&&emoji_atlas)return S_OK;
+    if(!remoji_atlas_pages_size())return E_FAIL;
+    const UINT64 start=tick();
+    memory_atlas_before=sample_memory();
+    memory_atlas_prepared={};memory_atlas_staging={};memory_atlas_bitmap={};memory_atlas_after={};
+    HRESULT hr=ensure_wic_factory();
+    if(SUCCEEDED(hr)&&(COMPACT_WIDTH>rt->GetMaximumBitmapSize()||COMPACT_HEIGHT>rt->GetMaximumBitmapSize()))
+        hr=E_INVALIDARG;
+    const auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+        D2D1_ALPHA_MODE_PREMULTIPLIED),96.f,96.f);
+    if(SUCCEEDED(hr))hr=rt->CreateBitmap(D2D1::SizeU(COMPACT_WIDTH,COMPACT_HEIGHT),nullptr,0,&props,&emoji_atlas);
+    if(FAILED(hr))return hr;
+    // Uninitialized portions are never drawn. Each referenced slot is filled
+    // completely, synchronously, before BeginDraw.
+    compact_active=true;atlas_width=COMPACT_WIDTH;atlas_height=COMPACT_HEIGHT;
+    ++atlas_loads;atlas_last_error=S_OK;last_atlas_loader=L"Compact PNG strips";
+    compact_texture_time.add(ms(tick()-start));
+    memory_atlas_bitmap=sample_memory();
+    return S_OK;
+}
+HRESULT load_compact_block(UINT block,UINT slot){
+    const UINT64 start=tick();
+    uint32_t length=0;const uint8_t* data=remoji_atlas_page(block,&length);
+    if(!length)return E_INVALIDARG;
+    IWICStream* stream=nullptr;IWICBitmapDecoder* decoder=nullptr;
+    IWICBitmapFrameDecode* frame=nullptr;IWICFormatConverter* converter=nullptr;
+    HRESULT hr=wic_factory->CreateStream(&stream);
+    if(SUCCEEDED(hr))hr=stream->InitializeFromMemory(const_cast<BYTE*>(data),length);
+    if(SUCCEEDED(hr))hr=wic_factory->CreateDecoderFromStream(stream,nullptr,WICDecodeMetadataCacheOnDemand,&decoder);
+    if(SUCCEEDED(hr))hr=decoder->GetFrame(0,&frame);
+    UINT width=0,height=0;
+    if(SUCCEEDED(hr))hr=frame->GetSize(&width,&height);
+    if(SUCCEEDED(hr)&&(width!=BLOCK_WIDTH||height!=ATLAS_TILE))hr=E_INVALIDARG;
+    if(SUCCEEDED(hr))hr=wic_factory->CreateFormatConverter(&converter);
+    if(SUCCEEDED(hr))hr=converter->Initialize(frame,GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,nullptr,0.,WICBitmapPaletteTypeCustom);
+    // One small reusable-scope staging buffer; no large decoded PNG or
+    // per-block Direct2D bitmap retained. Copy the full premultiplied strip.
+    std::array<BYTE,BLOCK_BYTES> pixels;
+    if(SUCCEEDED(hr)){
+        const UINT64 decode_start=tick();
+        hr=converter->CopyPixels(nullptr,BLOCK_WIDTH*4,BLOCK_BYTES,pixels.data());
+        compact_decode_time.add(ms(tick()-decode_start));
+        peak_app_staging_bytes=std::max(peak_app_staging_bytes,UINT64(BLOCK_BYTES));
+    }
+    release(converter);release(frame);release(decoder);release(stream);
+    if(SUCCEEDED(hr)){
+        const UINT left=(slot%BLOCK_COLS)*BLOCK_WIDTH,top=(slot/BLOCK_COLS)*ATLAS_TILE;
+        const D2D1_RECT_U dst={left,top,left+BLOCK_WIDTH,top+ATLAS_TILE};
+        const UINT64 upload_start=tick();
+        hr=emoji_atlas->CopyFromMemory(&dst,pixels.data(),BLOCK_WIDTH*4);
+        compact_upload_time.add(ms(tick()-upload_start));
+    }
+    if(SUCCEEDED(hr))++block_uploads;
+    compact_block_time.add(ms(tick()-start));
+    return hr;
+}
+// Pin every required block for this frame before admitting any miss. Even
+// with forty unrelated search results, no slot used by the current page can
+// be evicted to make room for a later cell in the same frame.
+HRESULT prepare_compact_page(){
+    const UINT64 start=tick();
+    std::array<UINT,std::tuple_size<decltype(page_cells)>::value> needed{};
+    UINT count=0;
+    for(UINT n=0;n<page_count;n++){
+        const auto& cell=page_cells[n];
+        if(cell.kind!=1||!atlas_source(cell.id))continue;
+        const UINT block=cell.id/BLOCK_TILES;
+        if(std::find(needed.begin(),needed.begin()+count,block)==needed.begin()+count)
+            needed[count++]=block;
+    }
+    if(!count)return S_OK;
+    const bool created=!compact_active;
+    HRESULT hr=create_compact_atlas();
+    for(UINT n=0;SUCCEEDED(hr)&&n<count;n++){
+        const UINT block=needed[n];
+        UINT slot=compact_slot(block);
+        if(slot!=NO_BLOCK){++block_hits;block_slots[slot].used=++block_clock;continue;}
+        ++block_misses;
+        UINT victim=NO_BLOCK;
+        for(UINT i=0;i<BLOCK_SLOTS;i++){
+            const auto& entry=block_slots[i];
+            if(entry.block==NO_BLOCK){victim=i;break;}
+            if(std::find(needed.begin(),needed.begin()+count,entry.block)!=needed.begin()+count)continue;
+            if(victim==NO_BLOCK||entry.used<block_slots[victim].used)victim=i;
+        }
+        if(victim==NO_BLOCK){hr=E_FAIL;break;}
+        const bool evict=block_slots[victim].block!=NO_BLOCK;
+        hr=load_compact_block(block,victim);
+        if(SUCCEEDED(hr)){
+            if(evict)++block_evictions;
+            block_slots[victim]={block,++block_clock};
+        }
+    }
+    if(created&&SUCCEEDED(hr))memory_atlas_after=sample_memory();
+    compact_prepare_time.add(ms(tick()-start));
+    return hr;
+}
+bool prepare_visible_atlas(){
+    if(compact_requested&&!compact_disabled){
+        const HRESULT hr=prepare_compact_page();
+        if(SUCCEEDED(hr))return true;
+        // Experimental path is opt-in. A decode/upload/device failure falls
+        // back to the original full atlas for the session, not a half-painted
+        // page. Report this explicitly so comparisons remain meaningful.
+        compact_last_error=hr;++compact_failures;compact_disabled=true;
+        if(hr==D2DERR_RECREATE_TARGET){discard_target();return false;}
+        release_atlas();
+    }
+    for(UINT n=0;n<page_count;n++){
+        if(page_cells[n].kind==1){ensure_atlas();break;}
+    }
+    return true;
+}
+bool has_atlas_tile(UINT id){
+    return emoji_atlas&&(!compact_active||compact_slot(id/BLOCK_TILES)!=NO_BLOCK);
+}
 void paint_atlas_tile(UINT id,float x,float y,float width,float height){
     // Fixed 96-DPI source bitmap; a transparent one-pixel border prevents
     // adjacent tiles from bleeding when scaled on higher-DPI screens.
-    const float left=float((id%ATLAS_COLS)*ATLAS_TILE),top=float((id/ATLAS_COLS)*ATLAS_TILE);
-    const D2D1_RECT_F src=D2D1::RectF(left,top,left+ATLAS_TILE,top+ATLAS_TILE);
+    UINT left=(id%ATLAS_COLS)*ATLAS_TILE,top=(id/ATLAS_COLS)*ATLAS_TILE;
+    if(compact_active){
+        const UINT slot=compact_slot(id/BLOCK_TILES);
+        if(slot==NO_BLOCK)return;
+        left=(slot%BLOCK_COLS)*BLOCK_WIDTH+(id%BLOCK_TILES)*ATLAS_TILE;
+        top=(slot/BLOCK_COLS)*ATLAS_TILE;
+    }
+    const D2D1_RECT_F src=D2D1::RectF(float(left),float(top),float(left+ATLAS_TILE),float(top+ATLAS_TILE));
     const float side=std::min({width,height,EMOJI_DIP});
     const D2D1_RECT_F dst=D2D1::RectF(x+(width-side)*.5f,y+(height-side)*.5f,
         x+(width+side)*.5f,y+(height+side)*.5f);
@@ -514,19 +665,15 @@ void paint(){
     if(created)target_creation.add(ms(tick()-paint_start));
     PAINTSTRUCT p{};BeginPaint(window,&p);
     UINT64 start=tick();
-    // Decode only on the first visible emoji page, before drawing any cell.
-    // The complete atlas is available on that same frame.
+    // Resolve every required color tile before BeginDraw. No pending tiles
+    // or mid-frame eviction: the page appears complete in a single paint.
     if(!capture){
         snapshot_page();
-        if(use_atlas()){
-            for(UINT n=0;n<page_count;n++){
-                if(page_cells[n].kind==1){ensure_atlas();break;}
-            }
-        }
+        if(use_atlas()&&!prepare_visible_atlas()){EndPaint(window,&p);redraw();return;}
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.2",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.3",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -543,7 +690,7 @@ void paint(){
             UINT i=offset+n;float x=GRID_LEFT+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
             if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
             const auto& cell=page_cells[n];
-            const UINT source=cell.kind==1&&use_atlas()&&emoji_atlas?atlas_source(cell.id):0;
+            const UINT source=cell.kind==1&&use_atlas()&&has_atlas_tile(cell.id)?atlas_source(cell.id):0;
             if(source){
                 if(source==1)++fluent_draws;else ++twemoji_draws;
                 paint_atlas_tile(cell.id,x+3,y+1,cell_w()-6,cell_h()-2);
@@ -718,7 +865,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.2 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.3 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -776,7 +923,22 @@ std::wstring stats(){
        <<L" | last HRESULT=0x"<<std::hex<<uint32_t(atlas_last_error)<<std::dec<<L"\r\n";
     out<<L"Emoji draws: Fluent="<<fluent_draws<<L" | Twemoji="<<twemoji_draws
        <<L" | monochrome fallback="<<mono_fallback_draws<<L" | superseded views="<<abandoned_views<<L"\r\n";
-    out<<L"Atlas loader: "<<(atlas_loader==AtlasLoader::WicDirect?L"Direct WIC":L"Buffered (comparison)")
+    UINT block_resident=0;
+    for(const auto& slot:block_slots)if(slot.block!=NO_BLOCK)++block_resident;
+    out<<L"Atlas layout: requested="<<(compact_requested?L"Compact":L"Full")
+       <<L" | active="<<(compact_active?L"Compact":emoji_atlas?L"Full":L"none")
+       <<L" | compact fallbacks="<<compact_failures<<L" | last compact HRESULT=0x"
+       <<std::hex<<uint32_t(compact_last_error)<<std::dec<<L"\r\n";
+    out<<L"Embedded compact strips: "<<remoji_atlas_pages_size()<<L" bytes | tiles/block="<<BLOCK_TILES
+       <<L" | cache slots="<<BLOCK_SLOTS<<L" | capacity bytes="<<UINT64(COMPACT_WIDTH)*COMPACT_HEIGHT*4<<L"\r\n";
+    out<<L"Compact cache: "<<block_resident<<L"/"<<BLOCK_SLOTS<<L" blocks | hits="<<block_hits
+       <<L" | misses="<<block_misses<<L" | uploads="<<block_uploads<<L" | evictions="<<block_evictions<<L"\r\n";
+    compact_texture_time.report(out,L"Compact texture creation");
+    compact_prepare_time.report(out,L"Compact prepare complete page");
+    compact_block_time.report(out,L"Compact block load incl WIC setup/cleanup");
+    compact_decode_time.report(out,L"Compact decode one block");
+    compact_upload_time.report(out,L"Compact upload one block");
+    out<<L"Atlas loader: "<<(compact_active?L"Compact PNG strips":atlas_loader==AtlasLoader::WicDirect?L"Direct WIC":L"Buffered (comparison)")
        <<L" | last successful="<<last_atlas_loader<<L" | direct loads="<<direct_loads
        <<L" | buffered loads="<<buffered_loads<<L" | direct fallbacks="<<direct_fallbacks
        <<L" | last direct error=0x"<<std::hex<<uint32_t(last_direct_error)<<std::dec<<L"\r\n";
@@ -1002,6 +1164,7 @@ extern "C" int remoji_native_run(){
             else if(wcscmp(argv[i],L"--buffered-atlas")==0)atlas_loader=AtlasLoader::Buffered;
             else if(wcscmp(argv[i],L"--software-target")==0)target_mode=TargetMode::Software;
             else if(wcscmp(argv[i],L"--automatic-target")==0)target_mode=TargetMode::Automatic;
+            else if(wcscmp(argv[i],L"--compact-atlas")==0)compact_requested=true;
         }
         LocalFree(argv);
     }

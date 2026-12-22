@@ -200,6 +200,31 @@ fn write_utf16(s: &str, out: *mut u16, cap: u32) -> u32 {
     if !len.is_null() { unsafe { *len = DATA.len() as u32; } }
     DATA.as_ptr()
 }
+static ATLAS_PAGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.pages"));
+
+fn atlas_page(data: &[u8], block: u32) -> Option<&[u8]> {
+    if data.get(..4)? != b"RMP1" { return None; }
+    let read = |i: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(data.get(i..i.checked_add(4)?)?.try_into().ok()?) as usize)
+    };
+    let count = read(4)?;
+    let index = block as usize;
+    if index >= count { return None; }
+    let header = count.checked_add(1)?.checked_mul(4)?.checked_add(8)?;
+    let entry = index.checked_mul(4)?.checked_add(8)?;
+    let start = read(entry)?;
+    let end = read(entry.checked_add(4)?)?;
+    if start < header || start >= end { return None; }
+    data.get(start..end)
+}
+
+#[no_mangle] extern "C" fn remoji_atlas_page(block: u32, len: *mut u32) -> *const u8 {
+    let page = atlas_page(ATLAS_PAGES, block).unwrap_or(&[]);
+    if !len.is_null() { unsafe { *len = page.len() as u32; } }
+    page.as_ptr()
+}
+#[no_mangle] extern "C" fn remoji_atlas_pages_size() -> u32 { ATLAS_PAGES.len() as u32 }
+
 #[no_mangle] extern "C" fn remoji_atlas_sources(len: *mut u32) -> *const u8 {
     static SOURCES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/emoji-atlas.map"));
     if !len.is_null() { unsafe { *len = SOURCES.len() as u32; } }
@@ -269,6 +294,27 @@ mod tests {
             assert_ne!(sources[id],0,"expected art for {glyph}");
         }
     }
+    #[test] fn compact_atlas_index_and_bounds() {
+        let mut fixture = b"RMP1".to_vec();
+        for n in [2u32, 20, 23, 25] { fixture.extend_from_slice(&n.to_le_bytes()); }
+        fixture.extend_from_slice(b"abcde");
+        assert_eq!(atlas_page(&fixture, 0), Some(&b"abc"[..]));
+        assert_eq!(atlas_page(&fixture, 1), Some(&b"de"[..]));
+        assert!(atlas_page(&fixture, 2).is_none());
+        assert!(atlas_page(&fixture[..22], 0).is_none());
+        assert!(atlas_page(&[], 0).is_none());
+        fixture[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(atlas_page(&fixture, 0).is_none());
+        if !ATLAS_PAGES.is_empty() {
+            let blocks = (3782 + 7) / 8;
+            for block in 0..blocks {
+                let page = atlas_page(ATLAS_PAGES, block).unwrap();
+                assert!(page.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            assert!(atlas_page(ATLAS_PAGES, blocks).is_none());
+        }
+    }
+
     #[test] fn mixed_and_search() {
         let mut s=State::new(test_path());
         assert!(s.visible.iter().any(|&i|s.entries[i].kind==1));

@@ -30,7 +30,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.2-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.3-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -159,6 +159,14 @@ The render-target change does not add artwork or external dependencies.
 The software path was selected because it reduced memory and CPU-side
 paint latency on the tested machine. Hardware, driver and workload
 differences can change the outcome.
+
+Version 1.0.3 also includes an opt-in experimental compact atlas:
+exit REmoji and run `remoji.exe --compact-atlas` to test a 1.5 MiB
+texture cache in place of the 15 MiB full atlas. It loads lossless strips
+before drawing each complete page. The default retains the full atlas
+until the new route is benchmarked. Both encoded artwork formats are
+included for comparison, so this build's executable is larger.
+See [development notes](DEVELOPMENT.md#compact-atlas-experiment).
 
 These are measured examples, not guarantees. Private working set is physical
 memory private to the process; total working set includes shared resident

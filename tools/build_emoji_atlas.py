@@ -9,11 +9,13 @@ import io
 import json
 from pathlib import Path
 import shutil
+import struct
 
 from PIL import Image, PngImagePlugin
 
 TILE = 32
 COLS = 64
+BLOCK_TILES = 8
 EDGE = 1
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 TONES = dict(zip(range(0x1F3FB, 0x1F400),
@@ -125,6 +127,33 @@ def generate_icon(fluent_root, output):
     print(f"Application icon: {icon.stat().st_size:,} bytes, sizes {ICON_SIZES}")
 
 
+def write_atlas_pages(image, count, output):
+    """Pack independent lossless PNG strips in original tile order.
+
+    RMP1 + little-endian u32 block count + count+1 absolute offsets + PNGs.
+    Each block covers eight consecutive tiles and never crosses an atlas row.
+    The unused tail of the final block is already transparent in the atlas.
+    """
+    if count <= 0 or image.size != (COLS * TILE, ((count + COLS - 1) // COLS) * TILE):
+        raise ValueError("Invalid source atlas for compact blocks")
+    blocks = []
+    for first in range(0, count, BLOCK_TILES):
+        x, y = (first % COLS) * TILE, (first // COLS) * TILE
+        strip = image.crop((x, y, x + BLOCK_TILES * TILE, y + TILE))
+        payload = io.BytesIO()
+        strip.save(payload, format="PNG", optimize=True)
+        blocks.append(payload.getvalue())
+    offsets = [8 + 4 * (len(blocks) + 1)]
+    for block in blocks:
+        offsets.append(offsets[-1] + len(block))
+    with output.open("wb") as file:
+        file.write(b"RMP1" + struct.pack("<I", len(blocks)))
+        file.write(struct.pack("<" + "I" * len(offsets), *offsets))
+        for block in blocks:
+            file.write(block)
+    print(f"Compact atlas: {len(blocks)} independently compressed strips, {offsets[-1]:,} bytes")
+
+
 def generate(catalog_path, fluent_root, twemoji_root, output, min_coverage=0.97):
     rows = catalog(catalog_path)
     fluent = fluent_index(fluent_root)
@@ -174,6 +203,7 @@ def generate(catalog_path, fluent_root, twemoji_root, output, min_coverage=0.97)
                       "Rasterized, resized and arranged into an atlas. "
                       "Source map identifies corresponding artwork.")
     image.save(output / "emoji-atlas.png", pnginfo=metadata, optimize=True)
+    write_atlas_pages(image, len(rows), output / "emoji-atlas.pages")
     (output / "emoji-atlas.map").write_bytes(sources)
     shutil.copyfile(catalog_path, output / "emoji-atlas.catalog.tsv")
     shutil.copyfile(fluent_root / "LICENSE", output / "FLUENT-LICENSE.txt")

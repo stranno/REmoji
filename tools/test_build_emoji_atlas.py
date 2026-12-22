@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import struct
 import json
 from pathlib import Path
 import tempfile
@@ -6,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image
-from build_emoji_atlas import generate, fluent_index, normalize, rasterize, generate_icon, ICON_SIZES
+from build_emoji_atlas import generate, fluent_index, normalize, rasterize, generate_icon, ICON_SIZES, write_atlas_pages, BLOCK_TILES, COLS, TILE
 
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15" fill="#ffcc00"/></svg>'
@@ -54,6 +56,7 @@ class AtlasTests(unittest.TestCase):
             mapping = (output / "emoji-atlas.map").read_bytes()
             self.assertEqual(mapping[:6], bytes([1, 1, 2, 2, 2, 0]))
             self.assertEqual(len(mapping), 65)
+            self.assertTrue((output / "emoji-atlas.pages").is_file())
             self.assertEqual((output / "emoji-atlas.catalog.tsv").read_bytes(), catalog.read_bytes())
             with Image.open(output / "emoji-atlas.png") as atlas:
                 self.assertEqual(atlas.size, (2048, 64))
@@ -63,6 +66,36 @@ class AtlasTests(unittest.TestCase):
                 self.assertEqual(atlas.getpixel((63, 1)), (0, 0, 0, 0))
                 self.assertEqual(atlas.getpixel((1, 33)), (255, 0, 0, 255))
                 self.assertIn("Fixture MIT", atlas.info["Fluent Emoji license"])
+
+    def test_compact_pages_lossless_and_ordered(self):
+        # Distinct RGBA bytes, including translucent edges and a partial last
+        # row, catch wrong block mapping and any unintended color quantization.
+        count = COLS * 2 + 11
+        height = ((count + COLS - 1) // COLS) * TILE
+        atlas = Image.new("RGBA", (COLS * TILE, height))
+        for index in range(count):
+            tile = Image.new("RGBA", (TILE - 2, TILE - 2),
+                             (index % 256, (index * 7) % 256, (index * 17) % 256, (index * 11) % 256))
+            atlas.paste(tile, ((index % COLS) * TILE + 1, (index // COLS) * TILE + 1))
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "atlas.pages"
+            write_atlas_pages(atlas, count, path)
+            pack = path.read_bytes()
+        self.assertEqual(pack[:4], b"RMP1")
+        blocks, = struct.unpack_from("<I", pack, 4)
+        self.assertEqual(blocks, (count + BLOCK_TILES - 1) // BLOCK_TILES)
+        offsets = struct.unpack_from("<" + "I" * (blocks + 1), pack, 8)
+        self.assertEqual(offsets[0], 8 + 4 * (blocks + 1))
+        self.assertEqual(offsets[-1], len(pack))
+        restored = Image.new("RGBA", atlas.size)
+        for block, (start, end) in enumerate(zip(offsets, offsets[1:])):
+            self.assertLess(start, end)
+            first = block * BLOCK_TILES
+            x, y = (first % COLS) * TILE, (first // COLS) * TILE
+            with Image.open(io.BytesIO(pack[start:end])) as source:
+                self.assertEqual(source.size, (BLOCK_TILES * TILE, TILE))
+                restored.paste(source.convert("RGBA"), (x, y))
+        self.assertEqual(restored.tobytes(), atlas.tobytes())
 
     def test_icon_multiresolution(self):
         with tempfile.TemporaryDirectory() as work:

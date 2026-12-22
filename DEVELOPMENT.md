@@ -44,7 +44,7 @@ upstream checkouts:
 python tools/build_emoji_atlas.py --fluent path/to/fluentui-emoji --twemoji path/to/twemoji
 ```
 
-The generated files are `assets/emoji-atlas.png`, `emoji-atlas.map`,
+The generated files are `assets/emoji-atlas.png`, `emoji-atlas.pages`, `emoji-atlas.map`,
 `emoji-atlas.catalog.tsv`, `remoji.ico` and upstream artwork license notices.
 The build verifies map size, ordering, source values and PNG dimensions.
 Coverage must be at least 97% overall and 50% Fluent; the tested 15.1 atlas
@@ -70,6 +70,45 @@ startup option. Exit REmoji before selecting any of these session flags:
 .\remoji.exe --mono --show
 .\remoji.exe --direct-color --show
 ```
+
+### Compact atlas experiment
+
+The experimental `--compact-atlas` flag keeps the same original 32 × 32
+tiles and their transparent borders. The artwork job packages independent
+256 × 32 PNG strips of eight consecutive catalog tiles in an indexed
+`RMP1` file. No color quantization, resizing or runtime SVG rendering is
+involved. The generator test reconstructs the source image byte-for-byte.
+
+The app reserves a single 512 × 768 PBGRA Direct2D bitmap (1.5 MiB).
+It holds 48 strips (384 tiles); every visible page has at most 40 entries.
+Before BeginDraw, resolve all requested blocks, protecting them from LRU
+eviction. A missing block is decoded through WIC into a 32 KiB temporary
+buffer, copied to its texture slot, and only then made available to draw.
+A complete page is submitted at once; no incremental redraw timer.
+The bitmap is retained while hidden and released with the target or when
+switching emoji mode. Device loss resets its slot mapping.
+
+The ordinary full atlas remains the default. Both encoded assets are
+embedded in this comparison build, so the executable is larger; the
+unselected encoded asset is not decoded. If the compact path fails,
+record the HRESULT and revert to the full atlas until the process exits.
+A build without the optional compact pack can also use the full atlas.
+`--buffered-atlas` controls the full-atlas loader only.
+
+Compare fresh instances using the software target:
+
+```powershell
+.\remoji.exe
+.\remoji.exe --compact-atlas
+```
+
+Open using the same hotkey, scroll the same range, try a dispersed search
+and the frequently used tab, and collect hidden-state statistics after
+five minutes. Check the reported requested/active layout, private working
+set, commit, warm open and page latency, cache misses and compact
+preparation time. The 1.5 MiB texture and 32 KiB staging figures are
+logical application-side sizes; actual process and driver allocations
+may be larger. No Windows benchmark for this mode is claimed yet.
 
 ### Direct2D target comparison
 
