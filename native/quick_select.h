@@ -11,13 +11,24 @@ constexpr double tab_dwell_ms = 1000.0;
 constexpr double release_timeout_ms = 1000.0;
 constexpr float dead_zone_dip = 6.f;
 constexpr float scroll_dead_zone_dip = 8.f;
-constexpr double scroll_rows_per_dip = .35;
-constexpr double scroll_max_rows_per_sec = 40.;
+constexpr double scroll_min_rows_per_sec = 1.;
+constexpr double scroll_max_rows_per_sec = 120.;
 constexpr double scroll_max_step_ms = 100.;
 
-inline double scroll_speed(float displacement) {
-    const double distance = std::max(0., double(std::abs(displacement))-scroll_dead_zone_dip);
-    const double speed = std::min(scroll_max_rows_per_sec, distance*scroll_rows_per_dip);
+struct ScrollBounds { float top = 0.f, bottom = 0.f; };
+
+inline double scroll_speed(float displacement, float up_span, float down_span) {
+    const double span = displacement < 0 ? up_span : down_span;
+    if (span <= 0.) return 0.;
+    const double distance = std::abs(displacement);
+    // Keep a neutral zone even when the anchor is very close to an edge,
+    // but do not make that edge unreachable at maximum speed.
+    const double dead = std::min(double(scroll_dead_zone_dip), span*.2);
+    if (distance <= dead) return 0.;
+    const double t = std::clamp((distance-dead)/(span-dead), 0., 1.);
+    // Cubic response: precise around the anchor, increasingly fast at the
+    // top/bottom of the anchor's monitor. No per-frame lookup or allocation.
+    const double speed = scroll_min_rows_per_sec + (scroll_max_rows_per_sec-scroll_min_rows_per_sec)*t*t*t;
     return displacement < 0 ? -speed : speed;
 }
 
@@ -31,7 +42,7 @@ struct State {
     Phase phase = Phase::Off;
     double started = 0, release_started = 0, tab_started = 0;
     bool moved = false, scrolling = false;
-    float scroll_anchor = 0;
+    float scroll_anchor = 0, scroll_up_span = 0, scroll_down_span = 0;
     double scroll_last = 0, scroll_fraction = 0;
     int scroll_delta = 0;
     std::uint32_t candidate = no_item, pending_tab = no_item;
@@ -59,7 +70,7 @@ struct State {
     Outcome update(double now, bool chord_down, bool keys_up, bool moved_now,
                    std::uint32_t hovered, bool page_ready,
                    std::uint32_t hovered_tab = no_item, std::uint32_t active_tab = no_item,
-                   bool scroll_down = false, float pointer_y = 0.f) {
+                   bool scroll_down = false, float pointer_y = 0.f, ScrollBounds bounds = {}) {
         scroll_delta = 0;
         if (!running()) return Outcome::None;
         if (phase == Phase::Pending) {
@@ -84,13 +95,15 @@ struct State {
                 if (!scrolling) {
                     scrolling = true;
                     scroll_anchor = pointer_y;
+                    scroll_up_span = std::max(0.f,pointer_y-bounds.top);
+                    scroll_down_span = std::max(0.f,bounds.bottom-pointer_y);
                     scroll_last = now;
                     scroll_fraction = 0;
                     return Outcome::None;
                 }
                 const double dt = std::clamp(now-scroll_last, 0., scroll_max_step_ms);
                 scroll_last = now;
-                const double speed = scroll_speed(pointer_y-scroll_anchor);
+                const double speed = scroll_speed(pointer_y-scroll_anchor,scroll_up_span,scroll_down_span);
                 if (!page_ready || speed == 0 || speed*scroll_fraction < 0) scroll_fraction = 0;
                 if (!page_ready || speed == 0) return Outcome::None;
                 scroll_fraction += speed*dt/1000.;

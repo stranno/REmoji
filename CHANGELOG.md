@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.8
+
+- Replace linear Space scrolling with a screen-relative cubic acceleration
+  curve: precise near the anchor and up to 120 rows/s at either screen
+  edge. Normalize each direction independently for off-center anchors and
+  snapshot monitor bounds once per press.
+- Keep the wheel, gesture controls, renderer and background behavior
+  unchanged. Add acceleration, monitor geometry and edge-case tests.
+
 ## 1.0.7
 
 - Allow mouse wheel scrolling during quick selection without ending the

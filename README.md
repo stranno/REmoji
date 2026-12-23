@@ -31,7 +31,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.7-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.8-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -89,8 +89,9 @@ Enable **Selección rápida (mantener atajo)** in the settings menu.
    Move to an item and release when you find it.
 5. **Scroll without the wheel:** keep holding the shortcut, then hold
    **Space** too. Move the mouse up or down. The further you move from
-   where you pressed Space, the faster the list scrolls. Move back to
-   that point to stop. Release **Space first**, then aim at an item and
+   where you pressed Space, the faster the list scrolls: slowly near
+   that point, very fast at the top or bottom of the screen. Move back to
+   the starting point to stop. Release **Space first**, then aim at an item and
    release the shortcut to select it. Think of it as a joystick.
 
 You can do all of this in one gesture. No clicks needed. The pointer goes
@@ -115,7 +116,9 @@ Activa **Selección rápida (mantener atajo)** en el menú.
 - **Desplazar:** gira la rueda del ratón sin soltar el atajo.
 - **Desplazar sin rueda:** mantén también Espacio y mueve el ratón hacia
   arriba o hacia abajo. Cuanto más lejos del punto donde pulsaste Espacio,
-  más rápido se mueve la lista. Vuelve a ese punto para pararla. Suelta
+  más rápido se mueve la lista: despacio cerca de ese punto y muy deprisa
+  al llegar al borde superior o inferior de la pantalla. Vuelve al punto
+  inicial para pararla. Suelta
   Espacio primero, busca el icono y suelta el atajo para pegarlo.
 - **Cancelar:** suelta el atajo fuera de una casilla o pulsa Escape. Si
   sueltas el atajo mientras mantienes Espacio, también se cancela.

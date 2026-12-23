@@ -156,8 +156,12 @@ The existing timer measures dwell, and selection is disabled until the
 new page has painted. Highlight only on dwell-target changes, not each
 timer tick.
 Wheel and Space-driven scrolling also use intentional view changes.
-Space anchors a bounded, distance-proportional row velocity with a neutral
-zone; fractional rows accumulate using elapsed time capped at 100 ms.
+Space captures the monitor bounds once per press. A cubic response maps
+the separate upward and downward travel distances (beyond an adaptive
+neutral zone) to 1–120 rows/s, with full speed at the screen edges. The
+anchor's monitor is retained even if the pointer crosses to another
+monitor during the gesture. Fractional rows accumulate using elapsed
+time capped at 100 ms.
 No new timer or per-tick animation is needed. Suppress tab dwell and
 selection while Space scrolls; if the shortcut is released during scroll,
 wait for all keys to be released and cancel. When Space is itself the
@@ -199,11 +203,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.7:
+manual smoke test pass. For 1.0.8:
 
 ```powershell
-git tag -a v1.0.7 -m "REmoji 1.0.7"
-git push origin v1.0.7
+git tag -a v1.0.8 -m "REmoji 1.0.8"
+git push origin v1.0.8
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.

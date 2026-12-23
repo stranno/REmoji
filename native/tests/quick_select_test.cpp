@@ -125,31 +125,42 @@ int main() {
     s.reset();
     assert(!s.running() && s.pending_tab == no_item);
 
-    // Joystick-style scroll speed is proportional, bounded and signed.
-    assert(scroll_speed(0) == 0 && scroll_speed(7) == 0 && scroll_speed(-8) == 0);
-    assert(scroll_speed(20) > 0 && scroll_speed(20) < scroll_speed(80));
-    assert(scroll_speed(-80) == -scroll_speed(80));
-    assert(scroll_speed(1000) == scroll_max_rows_per_sec);
+    // The cubic response is precise near the anchor, reaches full speed
+    // at either screen edge, and uses independent upward/downward spans.
+    assert(scroll_speed(0,200,200) == 0 && scroll_speed(7,200,200) == 0 &&
+           scroll_speed(-8,200,200) == 0);
+    assert(scroll_speed(20,200,200) > 0 && scroll_speed(20,200,200) < scroll_speed(80,200,200));
+    assert(scroll_speed(-80,200,200) == -scroll_speed(80,200,200));
+    assert(scroll_speed(1000,200,200) == scroll_max_rows_per_sec);
+    assert(scroll_speed(200,400,200) == 120. && scroll_speed(-400,400,200) == -120.);
+    assert(scroll_speed(104,400,200) == -scroll_speed(-204,400,200)); // half travel beyond dead zone
+    assert(scroll_speed(31,100,100)>2. && scroll_speed(31,100,100)<3.);
+    assert(scroll_speed(108,200,200)>15. && scroll_speed(108,200,200)<18.);
+    assert(scroll_speed(160,200,200)>50. && scroll_speed(160,200,200)<65.);
+    // Similar normalized displacement on differently sized monitors.
+    assert(scroll_speed(108,208,208)==scroll_speed(208,408,408));
+    assert(scroll_speed(1,1,1)==120. && scroll_speed(-1,1,1)==-120.);
+    assert(scroll_speed(1,100,0)==0. && scroll_speed(-1,0,100)==0.);
 
     // Pressing Space stores a fresh anchor, clears the selected cell and
     // pauses tab dwell. Returning to the anchor stops immediately.
     s.arm(0);
     s.update(120, true, false, true, 6, true, no_item, 0);
-    assert(s.update(140, true, false, true, 6, true, no_item, 0, true, 200) == Outcome::None);
+    assert(s.update(140, true, false, true, 6, true, no_item, 0, true, 200, {0,400}) == Outcome::None);
     assert(s.scrolling && s.candidate == no_item);
     assert(s.update(240, true, false, true, no_item, true, 1, 0, true, 207) == Outcome::None);
     assert(s.pending_tab == no_item && s.scroll_delta == 0);
     assert(s.update(340, true, false, true, no_item, true, 1, 0, true, 400) == Outcome::Scroll);
-    assert(s.scroll_delta == 4 && s.pending_tab == no_item);
+    assert(s.scroll_delta == 12 && s.pending_tab == no_item);
     s.invalidate_view();
     assert(s.scrolling && s.candidate == no_item);
     assert(s.update(440, true, false, true, no_item, true, 1, 0, true, 200) == Outcome::None);
     assert(s.scroll_delta == 0);
     assert(s.update(540, true, false, true, no_item, true, 1, 0, true, 0) == Outcome::Scroll);
-    assert(s.scroll_delta == -4);
+    assert(s.scroll_delta == -12);
     // Do not catch up with a huge scroll jump if a frame was delayed.
     assert(s.update(2540, true, false, true, no_item, true, 1, 0, true, 0) == Outcome::Scroll);
-    assert(s.scroll_delta == -4);
+    assert(s.scroll_delta == -12);
     // Wait for paint instead of repeatedly changing an unpainted view.
     assert(s.update(2640, true, false, true, no_item, false, 1, 0, true, 0) == Outcome::None);
     // Release Space only, then resume ordinary selection in the same gesture.
@@ -161,13 +172,26 @@ int main() {
 
     // A slow displacement accumulates fractional rows across samples.
     s.arm(0);
-    s.update(120, true, false, true, no_item, true, no_item, 0, true, 0);
+    s.update(120, true, false, true, no_item, true, no_item, 0, true, 0, {-100,100});
     int total=0;
     for(int i=1;i<=100;++i){
-        s.update(120+10*i, true, false, true, no_item, true, no_item, 0, true, 18);
+        s.update(120+10*i, true, false, true, no_item, true, no_item, 0, true, 31);
         total+=s.scroll_delta;
     }
-    assert(total==3); // 10 DIP above the dead zone, 3.5 rows per second.
+    assert(total==2); // Quarter travel beyond the dead zone, ~2.86 rows/s.
+
+    // Monitor with negative desktop coordinates and an off-center anchor.
+    // The bounds are captured when Space is pressed, not on each sample.
+    s.arm(0);
+    s.update(120, true, false, true, no_item, true, no_item, 0, true, -600, {-1000,-100});
+    assert(s.scroll_up_span==400 && s.scroll_down_span==500);
+    assert(s.update(220, true, false, true, no_item, true, no_item, 0, true, -100) == Outcome::Scroll);
+    assert(s.scroll_delta==12);
+    assert(s.update(320, true, false, true, no_item, true, no_item, 0, true, -1000) == Outcome::Scroll);
+    assert(s.scroll_delta==-12);
+    assert(s.update(336, true, false, true, no_item, true, no_item, 0, false, -1000) == Outcome::None);
+    s.update(352, true, false, true, no_item, true, no_item, 0, true, 700, {0,1000});
+    assert(s.scroll_up_span==700 && s.scroll_down_span==300);
 
     // Main shortcut released while Space is held: wait for all releases,
     // don't paste, don't type Space into the foreground app.

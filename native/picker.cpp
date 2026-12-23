@@ -638,7 +638,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.7",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.8",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -758,6 +758,16 @@ void select_item(bool copy_only){
     insert_latency.add(ms(tick()-start));
     if(!remoji_record(selected,false))++saves_failed;
 }
+quick_select::ScrollBounds quick_scroll_bounds(POINT anchor){
+    // Snapshot screen bounds once per Space press, including the taskbar.
+    // The top and bottom pixel both reach full speed, even when the anchor
+    // is off-center or the monitor has negative virtual-desktop coordinates.
+    MONITORINFO info{};info.cbSize=sizeof(info);
+    if(GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&info))
+        return {float(info.rcMonitor.top)/scale(),float(info.rcMonitor.bottom-1)/scale()};
+    const int top=GetSystemMetrics(SM_YVIRTUALSCREEN),height=GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    return {float(top)/scale(),float(top+std::max(1,height)-1)/scale()};
+}
 void advance_quick(){
     if(!quick.running())return;
     if(!shown||GetForegroundWindow()!=window){stop_quick(false);return;}
@@ -776,9 +786,12 @@ void advance_quick(){
     const bool scroll_down=quick_key!=VK_SPACE&&physical_key_down(VK_SPACE);
     const auto previous_phase=quick.phase;
     const bool previously_scrolling=quick.scrolling;
+    const auto bounds=scroll_down&&!previously_scrolling&&
+        (previous_phase==quick_select::Phase::Pending||previous_phase==quick_select::Phase::Tracking)&&
+        key_down&&(mods&quick_mods)==quick_mods?quick_scroll_bounds(p):quick_select::ScrollBounds{};
     const UINT previous_candidate=quick.candidate,previous_tab=quick.pending_tab;
     const auto outcome=quick.update(ms(tick()-init_tick),key_down&&(mods&quick_mods)==quick_mods,
-        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick,hovered_tab,tab,scroll_down,float(p.y)/scale());
+        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick,hovered_tab,tab,scroll_down,float(p.y)/scale(),bounds);
     if(previous_phase==quick_select::Phase::Pending&&quick.tracking())++quick_activated;
     if(!previously_scrolling&&quick.scrolling)++quick_scroll_sessions;
     if(inside&&(previous_phase!=quick.phase||previously_scrolling!=quick.scrolling)&&quick.tracking())
@@ -945,7 +958,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.7 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.8 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
