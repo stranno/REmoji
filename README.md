@@ -31,7 +31,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.5-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.6-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -82,6 +82,10 @@ Enable **Selección rápida (mantener atajo)** in the settings menu. A short
 tap still opens the normal picker. Hold the shortcut for about 120 ms,
 move the pointer at least six device-independent pixels and aim the
 crosshair at an occupied cell. Release the shortcut to select that item.
+While holding the shortcut, rest the pointer over another tab for one
+second to switch to it. An underline marks the waiting tab. You can
+switch tabs repeatedly, move to an item and release to select, all
+without clicking. Passing over tabs briefly does not switch them.
 The selection is frozen on release; automatic paste waits until the
 shortcut key and all modifiers are up. The original pointer position is
 restored on deliberate completion or cancellation while REmoji is still

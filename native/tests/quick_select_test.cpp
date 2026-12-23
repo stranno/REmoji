@@ -61,4 +61,67 @@ int main() {
     assert(s.update(1140, false, false, true, 2, true) == Outcome::Timeout);
     s.reset();
     assert(!s.running() && s.candidate == no_item);
+
+    // Dwell on another tab while holding the same chord. The old grid
+    // item is immediately invalid, and a switch needs a full second.
+    s.arm(0);
+    assert(s.update(120, true, false, true, 6, true, no_item, 0) == Outcome::None);
+    assert(s.candidate == 6);
+    assert(s.update(200, true, false, true, no_item, true, 1, 0) == Outcome::None);
+    assert(s.candidate == no_item && s.pending_tab == 1);
+    assert(s.update(1199, true, false, true, no_item, true, 1, 0) == Outcome::None);
+    assert(s.update(1200, true, false, true, no_item, true, 1, 0) == Outcome::SwitchTab);
+    assert(s.phase == Phase::Tracking && s.candidate == no_item && s.pending_tab == no_item);
+    // The adapter now switches tab and marks the view as not painted.
+    assert(s.update(1216, true, false, true, 4, false, no_item, 1) == Outcome::None);
+    assert(s.candidate == no_item);
+    // New grid is painted; choose there without reopening the picker.
+    assert(s.update(1232, true, false, true, 4, true, no_item, 1) == Outcome::None);
+    assert(s.candidate == 4);
+    // Another tab can be selected in the same gesture.
+    assert(s.update(1300, true, false, true, no_item, true, 3, 1) == Outcome::None);
+    assert(s.update(2300, true, false, true, no_item, true, 3, 1) == Outcome::SwitchTab);
+    // Staying on the now active tab must not trigger more switches.
+    assert(s.update(2316, true, false, true, no_item, true, 3, 3) == Outcome::None);
+    assert(s.update(4000, true, false, true, no_item, true, 3, 3) == Outcome::None);
+    assert(s.pending_tab == no_item);
+    assert(s.update(4016, true, false, true, 2, true, no_item, 3) == Outcome::None);
+    assert(s.update(4032, false, false, true, 2, true, no_item, 3) == Outcome::None);
+    assert(s.update(4048, false, true, true, 9, true, no_item, 3) == Outcome::Commit);
+    assert(s.candidate == 2);
+
+    // Passing across different tabs or exiting and reentering starts
+    // a fresh dwell; time spent on another tab never counts.
+    s.arm(0);
+    assert(s.update(120, true, false, true, no_item, true, 1, 0) == Outcome::None);
+    assert(s.update(900, true, false, true, no_item, true, 2, 0) == Outcome::None);
+    assert(s.update(1500, true, false, true, no_item, true, no_item, 0) == Outcome::None);
+    assert(s.pending_tab == no_item);
+    assert(s.update(1600, true, false, true, no_item, true, 2, 0) == Outcome::None);
+    assert(s.update(2599, true, false, true, no_item, true, 2, 0) == Outcome::None);
+    assert(s.update(2600, true, false, true, no_item, true, 2, 0) == Outcome::SwitchTab);
+
+    // Releasing on a tab cancels, even at the dwell deadline; no paste
+    // and no switch after the chord has been broken.
+    s.arm(0);
+    assert(s.update(120, true, false, true, no_item, true, 1, 0) == Outcome::None);
+    assert(s.update(1120, false, true, true, no_item, true, 1, 0) == Outcome::Cancel);
+    assert(s.pending_tab == no_item && s.candidate == no_item);
+
+    // A view change that has not painted yet cannot produce a pick.
+    s.arm(0);
+    s.update(120, true, false, true, no_item, true, 1, 0);
+    assert(s.update(1120, true, false, true, no_item, true, 1, 0) == Outcome::SwitchTab);
+    assert(s.update(1136, false, true, true, 4, false, no_item, 1) == Outcome::Cancel);
+
+    // During release delay, hovering another tab must not switch or
+    // alter the already frozen candidate.
+    s.arm(0);
+    s.update(120, true, false, true, 4, true, no_item, 0);
+    assert(s.update(140, false, false, true, 4, true, no_item, 0) == Outcome::None);
+    assert(s.update(800, false, false, true, no_item, true, 2, 0) == Outcome::None);
+    assert(s.pending_tab == no_item && s.candidate == 4);
+    assert(s.update(900, false, true, true, no_item, true, 2, 0) == Outcome::Commit);
+    s.reset();
+    assert(!s.running() && s.pending_tab == no_item);
 }

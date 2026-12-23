@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6
+
+- Switch tabs during quick selection by dwelling over an inactive tab for
+  one second. Keep the same held shortcut, pointer origin and original
+  paste target; select from the new section on release without clicking.
+- Underline the pending tab without per-tick animation. Reset dwell on
+  exit or changing tabs, and reject release over tabs or unpainted views.
+- Reuse the existing gesture-only timer, with no background polling or
+  renderer changes. Add a tab-switch counter and dwell regression tests.
+
 ## 1.0.5
 
 - Add optional hold-to-select mode, disabled by default. Tap the shortcut

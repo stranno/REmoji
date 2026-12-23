@@ -85,7 +85,7 @@ quick_select::State quick;
 POINT quick_origin{};
 UINT quick_key=0,quick_mods=0;
 UINT64 quick_armed=0,quick_taps=0,quick_activated=0,quick_picks=0,quick_pastes=0;
-UINT64 quick_cancelled=0,quick_timeouts=0,quick_ticks=0,quick_timer_failures=0;
+UINT64 quick_cancelled=0,quick_timeouts=0,quick_ticks=0,quick_timer_failures=0,quick_tab_switches=0;
 UINT64 view_revision=0;
 struct PageCell { wchar_t value[256]{}; UINT kind=0, id=UINT(-1); bool pinned=false; };
 std::array<PageCell,40> page_cells{};
@@ -478,6 +478,11 @@ UINT grid_item(float x,float y){
     const UINT n=row*columns()+col;
     return n<page_size()&&offset+n<result_count?offset+n:quick_select::no_item;
 }
+UINT tab_item(float x,float y){
+    if(x<10||x>=WIDTH-10||y<TAB_TOP||y>=TAB_BOTTOM)return quick_select::no_item;
+    UINT i=UINT((x-10)/((WIDTH-20)/5));
+    return i<5?i:quick_select::no_item;
+}
 bool pointer_over_picker(POINT p){
     const HWND under=WindowFromPoint(p);
     return under==window||(under&&IsChild(window,under));
@@ -511,8 +516,8 @@ void stop_quick(bool restore_pointer=false,bool cancelled=true){
         redraw();
     }
 }
-void view_changed(){
-    stop_quick(false);
+void view_changed(bool quick_tab=false){
+    if(!quick_tab)stop_quick(false);
     if(view_ready_tick)++abandoned_views;
     view_ready_tick=tick();
 }
@@ -583,14 +588,14 @@ void snapshot_page(){
         cell.kind=remoji_kind(offset+n);cell.id=remoji_item_id(offset+n);cell.pinned=remoji_pinned(offset+n);
     }
 }
-void query(){
+void query(bool quick_tab=false){
     if(scroll_dragging)stop_scroll_drag();
     wchar_t q[256]{};GetWindowTextW(edit,q,256);
     UINT64 start=tick();remoji_query(tab,q,uint32_t(wcslen(q)));
     result_count=remoji_count();++view_revision;search_latency.add(ms(tick()-start));++searches;
-    selected=offset=0;ensure_visible();view_changed();redraw();
+    selected=offset=0;ensure_visible();view_changed(quick_tab);redraw();
 }
-void set_tab(UINT value){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query();}
+void set_tab(UINT value,bool quick_tab=false){stop_scroll_drag();tab=value%5;selected=offset=0;wheel_remainder=0;query(quick_tab);}
 void move_selection(int delta){
     if(!result_count)return;
     int64_t n=int64_t(selected)+delta;
@@ -626,14 +631,17 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.5",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.6",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
     for(UINT i=0;i<5;i++){
         float x=10+i*(WIDTH-20)/5;
         if(i==tab)rect(x,TAB_TOP,(WIDTH-20)/5-2,TAB_BOTTOM-TAB_TOP,0x245044);
-        text(tabs[i],regular,x+7,TAB_TOP,(WIDTH-20)/5-9,TAB_BOTTOM-TAB_TOP,i==tab?0xffffff:0x9ba8b5);
+        const bool dwelling=quick.tracking()&&i==quick.pending_tab;
+        if(dwelling)rect(x,TAB_BOTTOM-2,(WIDTH-20)/5-2,2,0x9fe0c0);
+        text(tabs[i],regular,x+7,TAB_TOP,(WIDTH-20)/5-9,TAB_BOTTOM-TAB_TOP,
+            i==tab?0xffffff:dwelling?0x9fe0c0:0x9ba8b5);
     }
     line(10,TAB_BOTTOM,WIDTH-10,TAB_BOTTOM,0x456259);
     if(!capture){
@@ -667,6 +675,7 @@ void paint(){
     text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
     if(quick.tracking()){
         text(quick.phase==quick_select::Phase::Releasing?L"SUELTA las teclas restantes":
+            quick.pending_tab!=quick_select::no_item?L"Mantén el puntero sobre la pestaña (1 s)":
             L"Mueve el puntero y SUELTA el atajo para elegir",small_font,12,366,WIDTH-24,18,0x9fe0c0);
         text(L"ESC cancelar  Fuera de una casilla: cancelar",small_font,12,384,WIDTH-24,18,0xa0a8ad);
     }else{
@@ -748,16 +757,19 @@ void advance_quick(){
     if(!ScreenToClient(window,&client)){stop_quick(false);return;}
     const float dx=float(p.x-quick_origin.x)/scale(),dy=float(p.y-quick_origin.y)/scale();
     const bool moved=dx*dx+dy*dy>=quick_select::dead_zone_dip*quick_select::dead_zone_dip;
-    const UINT hovered=pointer_over_picker(p)?grid_item(client.x/scale(),client.y/scale()):quick_select::no_item;
+    const bool inside=pointer_over_picker(p);
+    const float x=client.x/scale(),y=client.y/scale();
+    const UINT hovered=inside?grid_item(x,y):quick_select::no_item;
+    const UINT hovered_tab=inside?tab_item(x,y):quick_select::no_item;
     const UINT mods=physical_modifiers();
     const bool key_down=physical_key_down(quick_key);
     const auto previous_phase=quick.phase;
-    const UINT previous_candidate=quick.candidate;
+    const UINT previous_candidate=quick.candidate,previous_tab=quick.pending_tab;
     const auto outcome=quick.update(ms(tick()-init_tick),key_down&&(mods&quick_mods)==quick_mods,
-        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick);
+        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick,hovered_tab,tab);
     if(previous_phase==quick_select::Phase::Pending&&quick.tracking()){
         ++quick_activated;
-        if(pointer_over_picker(p))SetCursor(LoadCursorW(nullptr,IDC_CROSS));
+        if(inside)SetCursor(LoadCursorW(nullptr,IDC_CROSS));
     }
     switch(outcome){
     case quick_select::Outcome::Tap:
@@ -777,9 +789,15 @@ void advance_quick(){
         if(inserts!=before)++quick_picks;else ++quick_cancelled;
         if(pastes!=before_paste)++quick_pastes;
         return;}
+    case quick_select::Outcome::SwitchTab:
+        // Only this intentional view change keeps the original hotkey
+        // target and timer. The new page must be painted before selection.
+        if(hovered_tab<5&&hovered_tab!=tab){++quick_tab_switches;set_tab(hovered_tab,true);}
+        else stop_quick(false);
+        return;
     case quick_select::Outcome::None:break;
     }
-    if(previous_phase!=quick.phase||previous_candidate!=quick.candidate)redraw();
+    if(previous_phase!=quick.phase||previous_candidate!=quick.candidate||previous_tab!=quick.pending_tab)redraw();
 }
 void place(){
     // The cursor is the anchor even if the original app exposes a text caret.
@@ -886,7 +904,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.5 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.6 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -966,7 +984,7 @@ std::wstring stats(){
     out<<L"Quick select: "<<(settings.quick_select?L"on":L"off")<<L" | armed="<<quick_armed
        <<L" | taps="<<quick_taps<<L" | gestures="<<quick_activated<<L" | picks="<<quick_picks
        <<L" | pasted="<<quick_pastes<<L" | cancelled="<<quick_cancelled<<L" | timeouts="<<quick_timeouts
-       <<L" | timer ticks="<<quick_ticks<<L" | timer failures="<<quick_timer_failures
+       <<L" | tab switches="<<quick_tab_switches<<L" | timer ticks="<<quick_ticks<<L" | timer failures="<<quick_timer_failures
        <<L" | timer active="<<(quick.running()?L"yes":L"no")<<L"\r\n";
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
@@ -1108,7 +1126,8 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         stop_quick(false);
         float x=GET_X_LPARAM(lp)/scale(),y=GET_Y_LPARAM(lp)/scale();
         if(y<29&&x>WIDTH-100){POINT p{};GetCursorPos(&p);menu(p);return 0;}
-        if(y>=TAB_TOP&&y<TAB_BOTTOM&&x>=10&&x<WIDTH-10){set_tab(UINT((x-10)/((WIDTH-20)/5)));SetFocus(edit);return 0;}
+        const UINT clicked_tab=tab_item(x,y);
+        if(clicked_tab!=quick_select::no_item){set_tab(clicked_tab);SetFocus(edit);return 0;}
         if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=SCROLL_X&&x<SCROLL_X+SCROLL_WIDTH){
             SetFocus(edit);scroll_press(y);return 0;}
         if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=GRID_LEFT&&x<GRID_RIGHT){

@@ -149,9 +149,14 @@ c++ -std=c++17 -Wall -Wextra -Werror native/tests/quick_select_test.cpp -o /tmp/
 The Windows adapter arms a 16 ms timer only for a registered shortcut
 opened with quick selection enabled. It also checks related key-up
 messages; the timer covers releases not delivered to the picker. It
-hit-tests the painted grid and cancels on view changes or focus loss.
+hit-tests the painted grid and tabs, and cancels on unexpected view
+changes or focus loss. A one-second dwell over an inactive tab requests
+an intentional view change without resetting the gesture or paste target.
+The existing timer measures dwell, and selection is disabled until the
+new page has painted. Highlight only on dwell-target changes, not each
+timer tick.
 The pointer is never captured or confined by the gesture. Diagnostics
-count taps, activations, selections, cancellations, paste dispatches and
+count taps, activations, selections, cancellations, paste dispatches, tab switches and
 timer ticks/failures; `timer active=no` is expected when hidden.
 
 Before publishing, test on Windows 11:
@@ -170,7 +175,11 @@ Before publishing, test on Windows 11:
    first, no movement, empty cells, outside, Escape, scrolling, typing,
    focus loss, restart persistence and copy-only mode. Verify the pointer
    returns on deliberate gesture completion, no paste occurs before all
-   modifiers are released, and the timer is inactive once hidden.
+   modifiers are released, and the timer is inactive once hidden. Hold over
+   each inactive tab for one second, cross tabs quickly without switching,
+   leave and reenter a tab to restart the dwell, switch several tabs in
+   one gesture, then release over an item on the newly painted page.
+   Release over a tab to cancel; verify no hidden timer remains.
 7. Verify the release ZIP extracts, all notices are present, the SHA-256
    matches and the executable reports the expected version.
 
@@ -179,11 +188,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.5:
+manual smoke test pass. For 1.0.6:
 
 ```powershell
-git tag -a v1.0.5 -m "REmoji 1.0.5"
-git push origin v1.0.5
+git tag -a v1.0.6 -m "REmoji 1.0.6"
+git push origin v1.0.6
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.
