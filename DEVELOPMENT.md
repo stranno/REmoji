@@ -170,6 +170,19 @@ The pointer is never captured or confined by the gesture. Diagnostics
 count taps, activations, selections, cancellations, paste dispatches, tab
 switches, Space sessions and actual scrolled rows, wheel rows and timer ticks/failures; `timer active=no` is expected when hidden.
 
+The embedded bilingual UI strings and language resolution are in
+`native/ui_text.h`. The saved `language` TSV field uses `system`, `en` or
+`es`; an absent or unknown field defaults to system. The native frontend
+resolves the display language at startup and when changing language.
+It updates the search cue and repaints without reloading the catalog.
+Performance report labels stay English, with a separate language field.
+Run the portable localization test with:
+
+```bash
+c++ -std=c++17 -Wall -Wextra -Werror native/tests/ui_text_test.cpp -o /tmp/remoji-ui-text-tests
+/tmp/remoji-ui-text-tests
+```
+
 Before publishing, test on Windows 11:
 
 1. Launch from a fresh settings directory or profile, check icon and tray.
@@ -195,7 +208,11 @@ Before publishing, test on Windows 11:
    distances, return to its anchor, release Space and select; test
    releasing the shortcut first, simultaneous release, focus loss and
    the Space-based shortcut case. Verify no hidden timer remains.
-7. Verify the release ZIP extracts, all notices are present, the SHA-256
+7. Change the UI language from the tray and picker, check both labels
+   and the search cue, confirm the preference survives a restart and
+   System default selects the Windows display language. Verify search,
+   selection and diagnostics remain unchanged.
+8. Verify the release ZIP extracts, all notices are present, the SHA-256
    matches and the executable reports the expected version.
 
 ## Publishing a GitHub Release
@@ -203,11 +220,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.8:
+manual smoke test pass. For 1.0.9:
 
 ```powershell
-git tag -a v1.0.8 -m "REmoji 1.0.8"
-git push origin v1.0.8
+git tag -a v1.0.9 -m "REmoji 1.0.9"
+git push origin v1.0.9
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.

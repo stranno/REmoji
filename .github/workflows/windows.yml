@@ -21,10 +21,12 @@ jobs:
           sudo apt-get install -y python3-cairosvg python3-pil
       - name: Test atlas generator and release tools
         run: /usr/bin/python3 -m unittest discover -s tools -p 'test_*.py'
-      - name: Test quick selection state machine
+      - name: Test quick selection and UI localization
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror native/tests/quick_select_test.cpp -o "$RUNNER_TEMP/quick-select-tests"
           "$RUNNER_TEMP/quick-select-tests"
+          c++ -std=c++17 -Wall -Wextra -Werror native/tests/ui_text_test.cpp -o "$RUNNER_TEMP/ui-text-tests"
+          "$RUNNER_TEMP/ui-text-tests"
       - name: Fetch pinned flat emoji sources
         shell: bash
         run: |

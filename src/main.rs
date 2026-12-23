@@ -31,10 +31,11 @@ struct Settings {
     key: u32,
     paste: u32,
     quick_select: u32,
+    language: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { tray: 1, autostart: 0, modifiers: 6, key: 0x7a, paste: 1, quick_select: 0 }
+        Self { tray: 1, autostart: 0, modifiers: 6, key: 0x7a, paste: 1, quick_select: 0, language: 0 }
     }
 }
 struct State {
@@ -95,12 +96,15 @@ impl State {
                             (tray.parse::<u32>(),start.parse::<u32>(),mods.parse::<u32>(),key.parse::<u32>(),paste.parse::<u32>()) {
                             if m != 0 && m <= 15 && (1..=254).contains(&k) {
                                 s.settings = Settings {tray: (t != 0) as u32, autostart:(a != 0) as u32,
-                                    modifiers:m,key:k,paste:(p != 0) as u32,quick_select:s.settings.quick_select};
+                                    modifiers:m,key:k,paste:(p != 0) as u32,quick_select:s.settings.quick_select,language:s.settings.language};
                             }
                         }
                     }
                     ["quick_select", value] => {
                         if let Ok(v) = value.parse::<u32>() { s.settings.quick_select = (v != 0) as u32; }
+                    }
+                    ["language", value] => {
+                        s.settings.language = match *value { "en" => 1, "es" => 2, _ => 0 };
                     }
                     ["usage", text, count, last, pinned] => {
                         if let (Some(t),Ok(c),Ok(l),Ok(p)) = (decode(text),count.parse(),last.parse(),pinned.parse::<u32>()) {
@@ -121,7 +125,8 @@ impl State {
     }
     fn save(&self) -> std::io::Result<()> {
         let s = self.settings;
-        let mut out = format!("# REmoji preferences. Edit while REmoji is closed.\nsettings\t{}\t{}\t{}\t{}\t{}\nquick_select\t{}\n", s.tray,s.autostart,s.modifiers,s.key,s.paste,s.quick_select);
+        let language = match s.language {1 => "en", 2 => "es", _ => "system"};
+        let mut out = format!("# REmoji preferences. Edit while REmoji is closed.\nsettings\t{}\t{}\t{}\t{}\t{}\nquick_select\t{}\nlanguage\t{}\n", s.tray,s.autostart,s.modifiers,s.key,s.paste,s.quick_select,language);
         for (t,l) in &self.custom { out.push_str(&format!("custom\t{t}\t{l}\n")); }
         let mut entries: Vec<_> = self.usage.iter().collect();
         entries.sort_by(|a,b| a.0.cmp(b.0));
@@ -330,11 +335,13 @@ mod tests {
         let path=test_path(); let mut s=State::new(path.clone());
         s.settings.paste=0;
         s.settings.quick_select=1;
+        s.settings.language=1;
         s.usage.insert("👩🏽‍💻".into(),Usage{count:12,last:now(),pinned:true});
         s.save().unwrap();
         let other=State::new(path.clone());
         assert_eq!(other.settings.paste,0);
         assert_eq!(other.settings.quick_select,1);
+        assert_eq!(other.settings.language,1);
         assert!(other.usage["👩🏽‍💻"].pinned);
         assert_eq!(other.usage["👩🏽‍💻"].count,12);
         let _=fs::remove_file(path);
@@ -345,9 +352,24 @@ mod tests {
         // memory policy on the next save.
         fs::write(&path, "memory_policy\t2\nsettings\t0\t1\t2\t188\t0\n").unwrap();
         let s=State::new(path.clone());
-        assert_eq!(s.settings,Settings {tray:0, autostart:1, modifiers:2, key:188, paste:0,quick_select:0});
+        assert_eq!(s.settings,Settings {tray:0, autostart:1, modifiers:2, key:188, paste:0,quick_select:0,language:0});
         s.save().unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("memory_policy"));
+        let _=fs::remove_file(path);
+    }
+    #[test] fn language_preference_migration() {
+        let path=test_path();
+        // Keep the new field independently of the order of the legacy row.
+        fs::write(&path, "language\tes\nsettings\t0\t1\t2\t188\t0\nquick_select\t1\n").unwrap();
+        let s=State::new(path.clone());
+        assert_eq!(s.settings.language,2);
+        assert_eq!(s.settings.key,188);
+        assert_eq!(s.settings.quick_select,1);
+        s.save().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("language\tes\n"));
+        assert_eq!(State::new(path.clone()).settings.language,2);
+        fs::write(&path,"language\tunknown\n").unwrap();
+        assert_eq!(State::new(path.clone()).settings.language,0);
         let _=fs::remove_file(path);
     }
     #[test] fn utf16_not_truncated_mid_surrogate() {

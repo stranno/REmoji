@@ -13,6 +13,7 @@ or background service.
 - Embedded Fluent Emoji Flat and Twemoji artwork; Unicode text is pasted,
   not an image.
 - Ranked frequently used, recent and pinned items in the default tab.
+- English and Spanish interface, with automatic display-language detection.
 - Fast search with English names and selected Spanish keywords, keyboard
   navigation and scrollbars.
 - Optional hold-to-select shortcut with mouse movement and release.
@@ -31,7 +32,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.8-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.9-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -42,7 +43,7 @@ Windows security controls. Keep the included licenses and notices with any
 redistribution.
 
 To update, disable start with Windows first if you intend to change the
-executable's path, select **Salir de REmoji**, replace the extracted files
+executable's path, select **Exit REmoji** (Salir de REmoji), replace the extracted files
 and restart. Re-enable autostart if desired. Your settings are retained.
 
 ## Controls
@@ -72,13 +73,21 @@ brings up the running picker. These entry points and the tray open are
 clipboard-only; automatic paste requires opening with a registered hotkey.
 
 The picker opens centered on the current pointer, constrained to that
-monitor's work area at its DPI. The USADOS tab blends frequent, recent and
+monitor's work area at its DPI. The USED (USADOS) tab blends frequent, recent and
 pinned items; searching from it spans all dictionaries. The other tabs
 limit results to their own dictionary.
 
+### Language
+
+REmoji defaults to Spanish if your Windows display language is Spanish,
+and English otherwise. Open **Language / Idioma** in the picker or tray
+menu to choose English, Español or System default. Changes are immediate
+and remembered across restarts. Searching works the same in both languages.
+
 ### Quick selection (optional)
 
-Enable **Selección rápida (mantener atajo)** in the settings menu.
+Enable **Quick selection (hold shortcut)** (Selección rápida (mantener
+atajo)) in the settings menu.
 
 1. **Open normally:** tap your shortcut once.
 2. **Pick without clicking:** hold the shortcut, move the crosshair onto an
@@ -139,8 +148,10 @@ the picker open after selection.
 The catalog stores Unicode sequences, so the receiving application's
 font and Unicode support determine what is ultimately displayed. This
 version targets Emoji 15.1, not newer Unicode releases. Its Spanish search
-aliases are partial, not a complete CLDR translation; UI labels are
-currently Spanish. Very high DPI may soften the raster artwork. Color and
+aliases are partial, not a complete CLDR translation. The interface is
+available in English and Spanish; catalog descriptions and performance
+statistics remain in English for consistency. Very high DPI may soften
+the raster artwork. Color and
 monochrome system-font fallback modes are available from the menu.
 
 Windows 11 x64 is the tested target. Windows 10, ARM64 and other platforms
@@ -174,7 +185,7 @@ while REmoji is running.
 
 Start with Windows is off by default. When enabled, REmoji sets the
 per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry named
-`REmoji`. Disable **Iniciar con Windows** and exit before uninstalling.
+`REmoji`. Disable **Start with Windows** (Iniciar con Windows) and exit before uninstalling.
 Delete the extracted directory; optionally delete the settings directory
 above to remove your history and preferences. There is no service or
 driver to uninstall. If the tray icon is hidden, the shortcut still

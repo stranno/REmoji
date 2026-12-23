@@ -23,9 +23,10 @@
 #include <new>
 #include <cstddef>
 #include "quick_select.h"
+#include "ui_text.h"
 
-struct Settings { uint32_t tray, autostart, modifiers, key, paste, quick_select; };
-static_assert(sizeof(Settings)==6*sizeof(uint32_t));
+struct Settings { uint32_t tray, autostart, modifiers, key, paste, quick_select, language; };
+static_assert(sizeof(Settings)==7*sizeof(uint32_t));
 extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
@@ -74,6 +75,12 @@ HICON app_icon=nullptr, tray_icon=nullptr;
 bool owns_app_icon=false, owns_tray_icon=false;
 UINT taskbar_created=0;
 Settings settings{};
+ui_text::Language language=ui_text::Language::English;
+const wchar_t* tr(ui_text::Text value){return ui_text::translate(language,value);}
+void apply_ui_language(){
+    language=ui_text::resolve(settings.language,PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_SPANISH);
+    if(edit)SendMessageW(edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(tr(ui_text::search)));
+}
 bool shown=false, menu_active=false, capture=false, tray_added=false, changing=false;
 bool custom_registered=false, dot_registered=false, emoji_registered=false;
 UINT tab=0, selected=0, offset=0, dpi=96;
@@ -621,8 +628,8 @@ void paint(){
         RECT r{};GetClientRect(window,&r);
         FillRect(dc,&r,reinterpret_cast<HBRUSH>(COLOR_WINDOW+1));
         const wchar_t* message=target_mode==TargetMode::Software
-            ?L"Direct2D software target unavailable. Exit REmoji and restart with --automatic-target."
-            :L"Direct2D is unavailable. Reopen REmoji or update the display driver.";
+            ?tr(ui_text::software_target_error)
+            :tr(ui_text::d2d_target_error);
         DrawTextW(dc,message,-1,&r,DT_CENTER|DT_WORDBREAK);
         EndPaint(window,&p);
         return;
@@ -638,10 +645,10 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.8",title_font,12,2,290,25,0x9fe0c0);
-    text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
-    if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
-    constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
+    text(L"REMOJI / 1.0.9",title_font,12,2,290,25,0x9fe0c0);
+    text(tr(ui_text::menu_title),regular,WIDTH-97,2,89,25,0x9fe0c0);
+    if(capture)text(tr(ui_text::capture_hotkey),small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
+    const wchar_t* tabs[]={tr(ui_text::used),tr(ui_text::emoji),tr(ui_text::kaomoji),tr(ui_text::symbols),tr(ui_text::extra)};
     for(UINT i=0;i<5;i++){
         float x=10+i*(WIDTH-20)/5;
         if(i==tab)rect(x,TAB_TOP,(WIDTH-20)/5-2,TAB_BOTTOM-TAB_TOP,0x245044);
@@ -652,7 +659,7 @@ void paint(){
     }
     line(10,TAB_BOTTOM,WIDTH-10,TAB_BOTTOM,0x456259);
     if(!capture){
-        if(!result_count)text(L"No hay resultados.",regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
+        if(!result_count)text(tr(ui_text::no_results),regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
         const UINT cols=columns();
         const UINT highlighted=quick.tracking()?quick.candidate:selected;
         for(UINT n=0;n<page_count;n++){
@@ -681,16 +688,16 @@ void paint(){
     text(description,small_font,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
     text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
     if(quick.tracking()){
-        text(quick.phase==quick_select::Phase::Cancelling?L"Cancelado: suelta las teclas":
-            quick.scrolling?L"Mueve arriba/abajo; suelta ESPACIO para elegir":
-            quick.phase==quick_select::Phase::Releasing?L"SUELTA las teclas restantes":
-            quick.pending_tab!=quick_select::no_item?L"Mantén el puntero sobre la pestaña (1 s)":
-            L"Mueve el puntero y SUELTA el atajo para elegir",small_font,12,366,WIDTH-24,18,0x9fe0c0);
-        text(quick_key==VK_SPACE?L"RUEDA desplazar  ESC cancelar":
-            L"ESPACIO + ratón / RUEDA desplazar  ESC cancelar",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+        text(quick.phase==quick_select::Phase::Cancelling?tr(ui_text::cancelled):
+            quick.scrolling?tr(ui_text::scrolling):
+            quick.phase==quick_select::Phase::Releasing?tr(ui_text::releasing):
+            quick.pending_tab!=quick_select::no_item?tr(ui_text::dwell):
+            tr(ui_text::choose),small_font,12,366,WIDTH-24,18,0x9fe0c0);
+        text(quick_key==VK_SPACE?tr(ui_text::wheel):
+            tr(ui_text::space_wheel),small_font,12,384,WIDTH-24,18,0xa0a8ad);
     }else{
-        text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
-        text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+        text(tr(ui_text::normal_keys),small_font,12,366,WIDTH-24,18,0xa0a8ad);
+        text(tr(ui_text::menu_keys),small_font,12,384,WIDTH-24,18,0xa0a8ad);
     }
     const UINT64 enddraw_start=tick();
     HRESULT hr=rt->EndDraw();const UINT64 enddraw_end=tick();EndPaint(window,&p);
@@ -945,7 +952,7 @@ void initial_hotkeys(){
     dot_registered=RegisterHotKey(window,HK_WIN_DOT,MOD_WIN|MOD_NOREPEAT,VK_OEM_PERIOD)!=FALSE;
     emoji_registered=RegisterHotKey(window,HK_EMOJI_KEY,MOD_WIN|MOD_SHIFT|MOD_ALT|MOD_CONTROL|MOD_NOREPEAT,VK_SPACE)!=FALSE;
 }
-std::wstring hotkey_label(){
+std::wstring hotkey_label(bool localized=false){
     std::wstring s;
     if(settings.modifiers&MOD_CONTROL)s+=L"Ctrl+";
     if(settings.modifiers&MOD_SHIFT)s+=L"Shift+";
@@ -953,15 +960,16 @@ std::wstring hotkey_label(){
     if(settings.modifiers&MOD_WIN)s+=L"Win+";
     wchar_t key[64]{};UINT scan=MapVirtualKeyW(settings.key,MAPVK_VK_TO_VSC);
     if(GetKeyNameTextW(LONG(scan<<16),key,64))s+=key;else s+=std::to_wstring(settings.key);
-    if(!custom_registered)s+=L" (unavailable)";
+    if(!custom_registered)s+=localized?tr(ui_text::unavailable):L" (unavailable)";
     return s;
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.8 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.9 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
+    out<<L"UI language: "<<ui_text::language_name(language)<<L" | preference: "<<ui_text::preference_name(settings.language)<<L"\r\n";
     out<<L"UI font: "<<ui_family<<L" | app icon: "<<(owns_app_icon?L"Fluent Flat":L"system fallback")<<L"\r\n";
     out<<L"Emoji renderer: "<<mode_name()<<L" | mode changes: "<<mode_changes<<L"\r\n";
     out<<L"D2D render target mode: "<<(target_mode==TargetMode::Software?L"Software (forced)":L"Automatic (hardware preferred)")
@@ -1044,7 +1052,7 @@ std::wstring stats(){
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
 }
-enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_QUICK};
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_QUICK,MENU_LANG_SYSTEM,MENU_LANG_EN,MENU_LANG_ES};
 void change_mode(EmojiMode mode){
     ++mode_changes;release_atlas();emoji_mode=mode;atlas_failed=false;
     view_changed();redraw();
@@ -1052,28 +1060,35 @@ void change_mode(EmojiMode mode){
 void menu(POINT p){
     stop_quick(false);
     HMENU m=CreatePopupMenu();if(!m)return;
-    AppendMenuW(m,MF_STRING,MENU_OPEN,shown?L"Ocultar":L"Abrir REmoji");
-    AppendMenuW(m,MF_STRING,MENU_STATS,L"Copiar estadísticas de rendimiento");
-    if(shown&&result_count)AppendMenuW(m,MF_STRING,MENU_PIN,remoji_pinned(selected)?L"Desfijar selección":L"Fijar selección");
+    AppendMenuW(m,MF_STRING,MENU_OPEN,shown?tr(ui_text::hide):tr(ui_text::open));
+    AppendMenuW(m,MF_STRING,MENU_STATS,tr(ui_text::stats));
+    if(shown&&result_count)AppendMenuW(m,MF_STRING,MENU_PIN,remoji_pinned(selected)?tr(ui_text::unpin):tr(ui_text::pin));
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    auto key=L"Cambiar atajo ("+hotkey_label()+L")";
+    auto key=tr(ui_text::change_hotkey)+hotkey_label(true)+L")";
     AppendMenuW(m,MF_STRING,MENU_HOTKEY,key.c_str());
-    if(!emoji_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Tecla Emoji: reservada o en uso por Windows");
-    if(!dot_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Win + . : reservado o en uso por Windows");
-    AppendMenuW(m,MF_STRING|(settings.paste?MF_CHECKED:0),MENU_PASTE,L"Pegar automáticamente al seleccionar");
-    AppendMenuW(m,MF_STRING|(settings.quick_select?MF_CHECKED:0),MENU_QUICK,L"Selección rápida (mantener atajo)");
-    AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,L"Iniciar con Windows");
-    AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,L"Mostrar icono de bandeja");
-    AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,L"Abrir carpeta de configuración");
+    if(!emoji_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,tr(ui_text::emoji_reserved));
+    if(!dot_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,tr(ui_text::win_dot_reserved));
+    AppendMenuW(m,MF_STRING|(settings.paste?MF_CHECKED:0),MENU_PASTE,tr(ui_text::auto_paste));
+    AppendMenuW(m,MF_STRING|(settings.quick_select?MF_CHECKED:0),MENU_QUICK,tr(ui_text::quick_select));
+    AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,tr(ui_text::autostart));
+    AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,tr(ui_text::tray));
+    AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,tr(ui_text::settings_folder));
     HMENU render_menu=CreatePopupMenu();
     if(render_menu){
-        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,L"Fluent Flat (atlas integrado)");
-        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,L"Monocromo (comparación)");
-        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,L"Color directo (compatibilidad)");
-        AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),L"Renderizado de emojis");
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Atlas&&!atlas_failed?MF_CHECKED:0),MENU_ATLAS,tr(ui_text::atlas));
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Monochrome||atlas_failed?MF_CHECKED:0),MENU_MONO,tr(ui_text::monochrome));
+        AppendMenuW(render_menu,MF_STRING|(emoji_mode==EmojiMode::Direct?MF_CHECKED:0),MENU_DIRECT,tr(ui_text::direct_color));
+        AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(render_menu),tr(ui_text::renderer));
+    }
+    HMENU lang_menu=CreatePopupMenu();
+    if(lang_menu){
+        AppendMenuW(lang_menu,MF_STRING|(settings.language==0?MF_CHECKED:0),MENU_LANG_SYSTEM,tr(ui_text::system_language));
+        AppendMenuW(lang_menu,MF_STRING|(settings.language==1?MF_CHECKED:0),MENU_LANG_EN,tr(ui_text::english));
+        AppendMenuW(lang_menu,MF_STRING|(settings.language==2?MF_CHECKED:0),MENU_LANG_ES,tr(ui_text::spanish));
+        if(!AppendMenuW(m,MF_POPUP,reinterpret_cast<UINT_PTR>(lang_menu),tr(ui_text::language)))DestroyMenu(lang_menu);
     }
     AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,MENU_QUIT,L"Salir de REmoji");
+    AppendMenuW(m,MF_STRING,MENU_QUIT,tr(ui_text::exit));
     menu_active=true;SetForegroundWindow(window);
     UINT cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,p.x,p.y,0,window,nullptr);
     DestroyMenu(m);menu_active=false;PostMessageW(window,WM_NULL,0,0);
@@ -1087,12 +1102,12 @@ void menu(POINT p){
     case MENU_PIN:if(!remoji_record(selected,true))++saves_failed;query();break;
     case MENU_TRAY:
         if(tray_added&&!custom_registered&&!dot_registered&&!emoji_registered){
-            MessageBoxW(window,L"Configura primero un atajo disponible para poder volver a abrir REmoji.",L"REmoji",MB_OK|MB_ICONWARNING);break;
+            MessageBoxW(window,tr(ui_text::tray_warning),L"REmoji",MB_OK|MB_ICONWARNING);break;
         }
         set_tray(!tray_added);settings.tray=tray_added?1:0;save_settings();break;
     case MENU_START:
         if(set_startup(!settings.autostart)){settings.autostart=!settings.autostart;save_settings();}
-        else MessageBoxW(window,L"No se pudo modificar el inicio con Windows.",L"REmoji",MB_OK|MB_ICONWARNING);break;
+        else MessageBoxW(window,tr(ui_text::autostart_error),L"REmoji",MB_OK|MB_ICONWARNING);break;
     case MENU_HOTKEY:
         if(!shown)show_picker();
         capture=true;SetFocus(edit);redraw();break;
@@ -1105,6 +1120,11 @@ void menu(POINT p){
     case MENU_ATLAS:change_mode(EmojiMode::Atlas);break;
     case MENU_MONO:change_mode(EmojiMode::Monochrome);break;
     case MENU_DIRECT:change_mode(EmojiMode::Direct);break;
+    case MENU_LANG_SYSTEM:
+    case MENU_LANG_EN:
+    case MENU_LANG_ES:
+        settings.language=cmd==MENU_LANG_EN?1:cmd==MENU_LANG_ES?2:0;
+        apply_ui_language();save_settings();break;
     case MENU_QUIT:DestroyWindow(window);return;
     default:break;
     }
@@ -1140,7 +1160,7 @@ bool keyboard(WPARAM vk,bool system){
            ((GetKeyState(VK_LWIN)&0x8000)||(GetKeyState(VK_RWIN)&0x8000)?MOD_WIN:0);
         if(!mods){MessageBeep(MB_ICONWARNING);return true;}
         if(register_custom(mods,UINT(vk))){capture=false;save_settings();redraw();}
-        else MessageBoxW(window,L"Atajo reservado o en uso. Prueba otro.",L"REmoji",MB_ICONWARNING|MB_OK);
+        else MessageBoxW(window,tr(ui_text::hotkey_error),L"REmoji",MB_ICONWARNING|MB_OK);
         return true;
     }
     if(vk==VK_ESCAPE){hide_picker(true);return true;}
@@ -1230,8 +1250,8 @@ extern "C" int remoji_native_run(){
         CloseHandle(singleton);return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();
-    if(!init_drawing()){MessageBoxW(nullptr,L"Direct2D / DirectWrite initialization failed.",L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
+    instance=GetModuleHandleW(nullptr);remoji_init();settings=remoji_get_settings();apply_ui_language();
+    if(!init_drawing()){MessageBoxW(nullptr,tr(ui_text::d2d_init_error),L"REmoji",MB_ICONERROR);CloseHandle(singleton);return 2;}
     // Resource 101 contains the same Fluent Flat icon at multiple sizes.
     app_icon=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,
         GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0));
@@ -1253,12 +1273,12 @@ extern "C" int remoji_native_run(){
         0,0,0,0,window,reinterpret_cast<HMENU>(1),instance,nullptr);
     if(!edit){DestroyWindow(window);CloseHandle(singleton);return 5;}
     SendMessageW(edit,EM_LIMITTEXT,255,0);
-    SendMessageW(edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"Buscar..."));
+    SendMessageW(edit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(tr(ui_text::search)));
     dpi=GetDpiForWindow(window);if(!dpi)dpi=96;layout_edit();
     initial_hotkeys();
     set_tray(settings.tray!=0||(!custom_registered&&!dot_registered&&!emoji_registered));
     if(!tray_added&&!custom_registered&&!dot_registered&&!emoji_registered){
-        MessageBoxW(window,L"No hay atajos ni bandeja disponibles.",L"REmoji",MB_OK|MB_ICONERROR);DestroyWindow(window);CloseHandle(singleton);return 6;
+        MessageBoxW(window,tr(ui_text::no_hotkeys),L"REmoji",MB_OK|MB_ICONERROR);DestroyWindow(window);CloseHandle(singleton);return 6;
     }
     init_ms=ms(tick()-init_tick);memory_startup=sample_memory();hide_tick=tick();idle_cpu_start=cpu_now();
     int argc=0;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);

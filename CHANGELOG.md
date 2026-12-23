@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.9
+
+- Localize the picker, tray menu, shortcut prompts, search cue, gesture
+  hints and error messages in English and Spanish. Default to the Windows
+  display language (Spanish or English fallback), with a persistent
+  Language / Idioma menu override. Switch immediately without reloading
+  the catalog or graphics.
+- Keep existing settings compatibility, search data, gesture behavior
+  and English performance report labels. Add portable localization and
+  language preference migration tests and update documentation.
+
 ## 1.0.8
 
 - Replace linear Space scrolling with a screen-relative cubic acceleration
