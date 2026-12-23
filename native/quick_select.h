@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
+#include <cmath>
 
 namespace quick_select {
 constexpr std::uint32_t no_item = UINT32_MAX;
@@ -8,9 +10,19 @@ constexpr double hold_ms = 120.0;
 constexpr double tab_dwell_ms = 1000.0;
 constexpr double release_timeout_ms = 1000.0;
 constexpr float dead_zone_dip = 6.f;
+constexpr float scroll_dead_zone_dip = 8.f;
+constexpr double scroll_rows_per_dip = .35;
+constexpr double scroll_max_rows_per_sec = 40.;
+constexpr double scroll_max_step_ms = 100.;
 
-enum class Phase { Off, Pending, Tracking, Releasing };
-enum class Outcome { None, Tap, Cancel, Commit, Timeout, SwitchTab };
+inline double scroll_speed(float displacement) {
+    const double distance = std::max(0., double(std::abs(displacement))-scroll_dead_zone_dip);
+    const double speed = std::min(scroll_max_rows_per_sec, distance*scroll_rows_per_dip);
+    return displacement < 0 ? -speed : speed;
+}
+
+enum class Phase { Off, Pending, Tracking, Releasing, Cancelling };
+enum class Outcome { None, Tap, Cancel, Commit, Timeout, SwitchTab, Scroll };
 
 // No OS dependencies. The caller supplies only the configured shortcut's
 // state and hit-tested item/tab in the visible picker. The item is frozen on
@@ -18,7 +30,10 @@ enum class Outcome { None, Tap, Cancel, Commit, Timeout, SwitchTab };
 struct State {
     Phase phase = Phase::Off;
     double started = 0, release_started = 0, tab_started = 0;
-    bool moved = false;
+    bool moved = false, scrolling = false;
+    float scroll_anchor = 0;
+    double scroll_last = 0, scroll_fraction = 0;
+    int scroll_delta = 0;
     std::uint32_t candidate = no_item, pending_tab = no_item;
 
     void arm(double now) {
@@ -28,21 +43,61 @@ struct State {
     }
     void reset() { *this = {}; }
     bool running() const { return phase != Phase::Off; }
-    bool tracking() const { return phase == Phase::Tracking || phase == Phase::Releasing; }
+    bool tracking() const { return phase == Phase::Tracking || phase == Phase::Releasing || phase == Phase::Cancelling; }
+    void invalidate_view() { candidate = pending_tab = no_item; }
+
+    Outcome cancel_scroll(bool keys_up, bool scroll_down) {
+        scrolling = false;
+        scroll_fraction = scroll_delta = 0;
+        invalidate_view();
+        phase = Phase::Cancelling;
+        // Suppress repeated Space in the original app: dismiss only once
+        // the user has let go of both shortcut and scroll key.
+        return keys_up && !scroll_down ? Outcome::Cancel : Outcome::None;
+    }
 
     Outcome update(double now, bool chord_down, bool keys_up, bool moved_now,
                    std::uint32_t hovered, bool page_ready,
-                   std::uint32_t hovered_tab = no_item, std::uint32_t active_tab = no_item) {
+                   std::uint32_t hovered_tab = no_item, std::uint32_t active_tab = no_item,
+                   bool scroll_down = false, float pointer_y = 0.f) {
+        scroll_delta = 0;
         if (!running()) return Outcome::None;
         if (phase == Phase::Pending) {
             // If release is already observed before activation, it is a
             // normal tap, even if a slow first paint delayed this update.
             if (!chord_down) return Outcome::Tap;
-            if (now - started < hold_ms) return Outcome::None;
+            if (now - started < hold_ms && !scroll_down) return Outcome::None;
             phase = Phase::Tracking;
         }
         if (phase == Phase::Tracking) {
             moved = moved || moved_now;
+            if (scrolling || scroll_down) {
+                invalidate_view();
+                if (!chord_down) return cancel_scroll(keys_up, scroll_down);
+                if (!scroll_down) {
+                    // Resume picking only on the next sample. No leftover
+                    // velocity or dwell, even when both keys release together.
+                    scrolling = false;
+                    scroll_fraction = 0;
+                    return Outcome::None;
+                }
+                if (!scrolling) {
+                    scrolling = true;
+                    scroll_anchor = pointer_y;
+                    scroll_last = now;
+                    scroll_fraction = 0;
+                    return Outcome::None;
+                }
+                const double dt = std::clamp(now-scroll_last, 0., scroll_max_step_ms);
+                scroll_last = now;
+                const double speed = scroll_speed(pointer_y-scroll_anchor);
+                if (!page_ready || speed == 0 || speed*scroll_fraction < 0) scroll_fraction = 0;
+                if (!page_ready || speed == 0) return Outcome::None;
+                scroll_fraction += speed*dt/1000.;
+                scroll_delta = static_cast<int>(scroll_fraction);
+                scroll_fraction -= scroll_delta;
+                return scroll_delta ? Outcome::Scroll : Outcome::None;
+            }
             // Do not select an unpainted or initially stationary cell.
             candidate = moved && page_ready && hovered_tab == no_item ? hovered : no_item;
             if (chord_down) {
@@ -65,7 +120,10 @@ struct State {
             phase = Phase::Releasing;
             release_started = now;
         }
+        if (phase == Phase::Cancelling)
+            return keys_up && !scroll_down ? Outcome::Cancel : Outcome::None;
         if (phase == Phase::Releasing) {
+            if (scroll_down) return cancel_scroll(keys_up, scroll_down);
             // A re-pressed chord or a stuck modifier is a cancellation, not
             // a reason to synthesize key releases or paste into another app.
             if (chord_down) return Outcome::Cancel;

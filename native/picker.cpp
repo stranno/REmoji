@@ -86,6 +86,7 @@ POINT quick_origin{};
 UINT quick_key=0,quick_mods=0;
 UINT64 quick_armed=0,quick_taps=0,quick_activated=0,quick_picks=0,quick_pastes=0;
 UINT64 quick_cancelled=0,quick_timeouts=0,quick_ticks=0,quick_timer_failures=0,quick_tab_switches=0;
+UINT64 quick_scroll_sessions=0,quick_space_rows=0,quick_wheel_rows=0;
 UINT64 view_revision=0;
 struct PageCell { wchar_t value[256]{}; UINT kind=0, id=UINT(-1); bool pinned=false; };
 std::array<PageCell,40> page_cells{};
@@ -494,6 +495,8 @@ UINT physical_modifiers(){
         (physical_key_down(VK_MENU)?MOD_ALT:0)|
         ((physical_key_down(VK_LWIN)||physical_key_down(VK_RWIN))?MOD_WIN:0);
 }
+bool quick_chord_down(){return physical_key_down(quick_key)&&(physical_modifiers()&quick_mods)==quick_mods;}
+bool quick_scroll_key(WPARAM vk){return vk==VK_SPACE&&quick_key!=VK_SPACE;}
 bool quick_related_key(WPARAM vk){
     return vk==quick_key||vk==VK_CONTROL||vk==VK_LCONTROL||vk==VK_RCONTROL||
         vk==VK_SHIFT||vk==VK_LSHIFT||vk==VK_RSHIFT||
@@ -516,8 +519,9 @@ void stop_quick(bool restore_pointer=false,bool cancelled=true){
         redraw();
     }
 }
-void view_changed(bool quick_tab=false){
-    if(!quick_tab)stop_quick(false);
+void view_changed(bool keep_quick=false){
+    if(!keep_quick)stop_quick(false);
+    else quick.invalidate_view();
     if(view_ready_tick)++abandoned_views;
     view_ready_tick=tick();
 }
@@ -534,16 +538,19 @@ Scrollbar scrollbar(){
     float thumb_top=track_top+(maximum?(track_height-thumb_height)*float(offset/columns())/float(maximum):0.f);
     return {track_top,track_height,thumb_top,thumb_height,maximum};
 }
-void scroll_to_row(int64_t row){
-    if(!result_count)return;
+int scroll_to_row(int64_t row,bool keep_quick=false){
+    if(!result_count)return 0;
     const UINT next=UINT(std::clamp<int64_t>(row,0,max_scroll_row()))*columns();
-    if(next==offset)return;
+    if(next==offset)return 0;
+    const int changed=int(next/columns())-int(offset/columns());
     offset=next;
     const UINT end=std::min(result_count-1,offset+page_size()-1);
     selected=std::clamp(selected,offset,end);
-    view_changed();redraw();
+    if(keep_quick)quick.moved=true;
+    view_changed(keep_quick);redraw();
+    return changed;
 }
-void scroll_rows(int delta){scroll_to_row(int64_t(offset/columns())+delta);}
+int scroll_rows(int delta,bool keep_quick=false){return scroll_to_row(int64_t(offset/columns())+delta,keep_quick);}
 void stop_scroll_drag(){
     bool was=scroll_dragging;
     scroll_dragging=false;
@@ -631,7 +638,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.6",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.7",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -674,10 +681,13 @@ void paint(){
     text(description,small_font,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
     text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
     if(quick.tracking()){
-        text(quick.phase==quick_select::Phase::Releasing?L"SUELTA las teclas restantes":
+        text(quick.phase==quick_select::Phase::Cancelling?L"Cancelado: suelta las teclas":
+            quick.scrolling?L"Mueve arriba/abajo; suelta ESPACIO para elegir":
+            quick.phase==quick_select::Phase::Releasing?L"SUELTA las teclas restantes":
             quick.pending_tab!=quick_select::no_item?L"Mantén el puntero sobre la pestaña (1 s)":
             L"Mueve el puntero y SUELTA el atajo para elegir",small_font,12,366,WIDTH-24,18,0x9fe0c0);
-        text(L"ESC cancelar  Fuera de una casilla: cancelar",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+        text(quick_key==VK_SPACE?L"RUEDA desplazar  ESC cancelar":
+            L"ESPACIO + ratón / RUEDA desplazar  ESC cancelar",small_font,12,384,WIDTH-24,18,0xa0a8ad);
     }else{
         text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
         text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
@@ -763,14 +773,16 @@ void advance_quick(){
     const UINT hovered_tab=inside?tab_item(x,y):quick_select::no_item;
     const UINT mods=physical_modifiers();
     const bool key_down=physical_key_down(quick_key);
+    const bool scroll_down=quick_key!=VK_SPACE&&physical_key_down(VK_SPACE);
     const auto previous_phase=quick.phase;
+    const bool previously_scrolling=quick.scrolling;
     const UINT previous_candidate=quick.candidate,previous_tab=quick.pending_tab;
     const auto outcome=quick.update(ms(tick()-init_tick),key_down&&(mods&quick_mods)==quick_mods,
-        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick,hovered_tab,tab);
-    if(previous_phase==quick_select::Phase::Pending&&quick.tracking()){
-        ++quick_activated;
-        if(inside)SetCursor(LoadCursorW(nullptr,IDC_CROSS));
-    }
+        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick,hovered_tab,tab,scroll_down,float(p.y)/scale());
+    if(previous_phase==quick_select::Phase::Pending&&quick.tracking())++quick_activated;
+    if(!previously_scrolling&&quick.scrolling)++quick_scroll_sessions;
+    if(inside&&(previous_phase!=quick.phase||previously_scrolling!=quick.scrolling)&&quick.tracking())
+        SetCursor(LoadCursorW(nullptr,quick.scrolling?IDC_SIZENS:IDC_CROSS));
     switch(outcome){
     case quick_select::Outcome::Tap:
         ++quick_taps;stop_quick(false,false);return;
@@ -790,14 +802,43 @@ void advance_quick(){
         if(pastes!=before_paste)++quick_pastes;
         return;}
     case quick_select::Outcome::SwitchTab:
-        // Only this intentional view change keeps the original hotkey
-        // target and timer. The new page must be painted before selection.
+        // Intentional tab/scroll changes retain the original target and
+        // timer. The new page must be painted before selection.
         if(hovered_tab<5&&hovered_tab!=tab){++quick_tab_switches;set_tab(hovered_tab,true);}
         else stop_quick(false);
         return;
+    case quick_select::Outcome::Scroll:
+        quick_space_rows+=std::abs(scroll_rows(quick.scroll_delta,true));
+        break;
     case quick_select::Outcome::None:break;
     }
-    if(previous_phase!=quick.phase||previous_candidate!=quick.candidate||previous_tab!=quick.pending_tab)redraw();
+    if(previous_phase!=quick.phase||previously_scrolling!=quick.scrolling||
+        previous_candidate!=quick.candidate||previous_tab!=quick.pending_tab)redraw();
+}
+void picker_wheel(WPARAM wp){
+    if(!shown||capture)return;
+    bool keep_quick=false;
+    if(quick.running()){
+        if(quick.phase==quick_select::Phase::Cancelling||
+            (quick.scrolling&&!quick_chord_down())){
+            advance_quick();return;
+        }
+        if(quick.phase==quick_select::Phase::Releasing){
+            // A wheel event after the choice was frozen must not paste
+            // an item from a different page.
+            stop_quick(false);return;
+        }
+        keep_quick=quick_chord_down();
+        if(!keep_quick)stop_quick(false);
+        else if(quick.pending_tab!=quick_select::no_item){quick.invalidate_view();redraw();}
+    }
+    wheel_remainder+=GET_WHEEL_DELTA_WPARAM(wp);
+    const int notches=wheel_remainder/WHEEL_DELTA;
+    wheel_remainder%=WHEEL_DELTA;
+    if(notches){
+        const int changed=scroll_rows(-notches*2,keep_quick);
+        if(keep_quick)quick_wheel_rows+=std::abs(changed);
+    }
 }
 void place(){
     // The cursor is the anchor even if the original app exposes a text caret.
@@ -904,7 +945,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.6 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.7 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -984,7 +1025,8 @@ std::wstring stats(){
     out<<L"Quick select: "<<(settings.quick_select?L"on":L"off")<<L" | armed="<<quick_armed
        <<L" | taps="<<quick_taps<<L" | gestures="<<quick_activated<<L" | picks="<<quick_picks
        <<L" | pasted="<<quick_pastes<<L" | cancelled="<<quick_cancelled<<L" | timeouts="<<quick_timeouts
-       <<L" | tab switches="<<quick_tab_switches<<L" | timer ticks="<<quick_ticks<<L" | timer failures="<<quick_timer_failures
+       <<L" | tab switches="<<quick_tab_switches<<L" | space scrolls="<<quick_scroll_sessions
+       <<L" | space rows="<<quick_space_rows<<L" | wheel rows="<<quick_wheel_rows<<L" | timer ticks="<<quick_ticks<<L" | timer failures="<<quick_timer_failures
        <<L" | timer active="<<(quick.running()?L"yes":L"no")<<L"\r\n";
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
@@ -1060,7 +1102,14 @@ bool keyboard(WPARAM vk,bool system){
     if(!shown)return false;
     if(quick.running()){
         if(vk==VK_ESCAPE){hide_picker(true);return true;}
-        if(quick_related_key(vk)){
+        if(quick_scroll_key(vk)){
+            if(quick.phase==quick_select::Phase::Pending&&!quick_chord_down()){
+                ++quick_taps;stop_quick(false,false);
+            }else{
+                // Space is a local gesture control, not a search character.
+                advance_quick();return true;
+            }
+        }else if(quick_related_key(vk)){
             // Do not type a repeated shortcut key into the focused edit box.
             // If a pending tap has already ended, restore normal typing.
             if(quick.phase==quick_select::Phase::Pending&&
@@ -1112,7 +1161,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_TIMER:
         if(wp==QUICK_TIMER){if(quick.running()){++quick_ticks;advance_quick();}return 0;}break;
     case WM_SETCURSOR:
-        if(shown&&quick.tracking()&&LOWORD(lp)==HTCLIENT){SetCursor(LoadCursorW(nullptr,IDC_CROSS));return TRUE;}
+        if(shown&&quick.tracking()&&LOWORD(lp)==HTCLIENT){SetCursor(LoadCursorW(nullptr,quick.scrolling?IDC_SIZENS:IDC_CROSS));return TRUE;}
         break;
     case WM_REOPEN:
         stop_quick(false);
@@ -1143,14 +1192,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         if(scroll_dragging){scroll_dragging=false;redraw();}return 0;
     case WM_CANCELMODE:
         stop_quick(false);stop_scroll_drag();return 0;
-    case WM_MOUSEWHEEL:{
-        stop_quick(false);
-        if(!capture){
-            wheel_remainder+=GET_WHEEL_DELTA_WPARAM(wp);
-            int notches=wheel_remainder/WHEEL_DELTA;
-            wheel_remainder%=WHEEL_DELTA;
-            if(notches)scroll_rows(-notches*2);
-        }return 0;}
+    case WM_MOUSEWHEEL:picker_wheel(wp);return 0;
     case WM_CONTEXTMENU:{POINT p{};GetCursorPos(&p);menu(p);return 0;}
     case WM_TRAY:
         if(lp==WM_LBUTTONUP){show_picker();}
@@ -1224,14 +1266,15 @@ extern "C" int remoji_native_run(){
     while((result=GetMessageW(&message,nullptr,0,0))>0){
         if(shown&&(message.hwnd==window||message.hwnd==edit)){
             if(quick.running()){
-                if((message.message==WM_KEYUP||message.message==WM_SYSKEYUP)&&quick_related_key(message.wParam)){
+                if((message.message==WM_KEYUP||message.message==WM_SYSKEYUP)&&(quick_related_key(message.wParam)||quick_scroll_key(message.wParam))){
                     advance_quick();continue;
                 }
-                // Clicking or scrolling explicitly switches back to the
-                // conventional picker, including clicks on the child edit.
+                if(message.message==WM_MOUSEWHEEL){picker_wheel(message.wParam);continue;}
+                // Clicking switches back to the conventional picker,
+                // including clicks on the child edit.
                 if(message.message==WM_LBUTTONDOWN||message.message==WM_RBUTTONDOWN||
                     message.message==WM_MBUTTONDOWN||message.message==WM_XBUTTONDOWN||
-                    message.message==WM_MOUSEWHEEL||message.message==WM_MOUSEHWHEEL)stop_quick(false);
+                    message.message==WM_MOUSEHWHEEL)stop_quick(false);
             }
             if((message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&
               keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;

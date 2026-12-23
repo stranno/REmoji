@@ -124,4 +124,78 @@ int main() {
     assert(s.update(900, false, true, true, no_item, true, 2, 0) == Outcome::Commit);
     s.reset();
     assert(!s.running() && s.pending_tab == no_item);
+
+    // Joystick-style scroll speed is proportional, bounded and signed.
+    assert(scroll_speed(0) == 0 && scroll_speed(7) == 0 && scroll_speed(-8) == 0);
+    assert(scroll_speed(20) > 0 && scroll_speed(20) < scroll_speed(80));
+    assert(scroll_speed(-80) == -scroll_speed(80));
+    assert(scroll_speed(1000) == scroll_max_rows_per_sec);
+
+    // Pressing Space stores a fresh anchor, clears the selected cell and
+    // pauses tab dwell. Returning to the anchor stops immediately.
+    s.arm(0);
+    s.update(120, true, false, true, 6, true, no_item, 0);
+    assert(s.update(140, true, false, true, 6, true, no_item, 0, true, 200) == Outcome::None);
+    assert(s.scrolling && s.candidate == no_item);
+    assert(s.update(240, true, false, true, no_item, true, 1, 0, true, 207) == Outcome::None);
+    assert(s.pending_tab == no_item && s.scroll_delta == 0);
+    assert(s.update(340, true, false, true, no_item, true, 1, 0, true, 400) == Outcome::Scroll);
+    assert(s.scroll_delta == 4 && s.pending_tab == no_item);
+    s.invalidate_view();
+    assert(s.scrolling && s.candidate == no_item);
+    assert(s.update(440, true, false, true, no_item, true, 1, 0, true, 200) == Outcome::None);
+    assert(s.scroll_delta == 0);
+    assert(s.update(540, true, false, true, no_item, true, 1, 0, true, 0) == Outcome::Scroll);
+    assert(s.scroll_delta == -4);
+    // Do not catch up with a huge scroll jump if a frame was delayed.
+    assert(s.update(2540, true, false, true, no_item, true, 1, 0, true, 0) == Outcome::Scroll);
+    assert(s.scroll_delta == -4);
+    // Wait for paint instead of repeatedly changing an unpainted view.
+    assert(s.update(2640, true, false, true, no_item, false, 1, 0, true, 0) == Outcome::None);
+    // Release Space only, then resume ordinary selection in the same gesture.
+    assert(s.update(2656, true, false, true, 4, true, no_item, 0, false, 0) == Outcome::None);
+    assert(!s.scrolling && s.candidate == no_item);
+    assert(s.update(2672, true, false, true, 4, true, no_item, 0) == Outcome::None);
+    assert(s.update(2688, false, true, true, 4, true, no_item, 0) == Outcome::Commit);
+    assert(s.candidate == 4);
+
+    // A slow displacement accumulates fractional rows across samples.
+    s.arm(0);
+    s.update(120, true, false, true, no_item, true, no_item, 0, true, 0);
+    int total=0;
+    for(int i=1;i<=100;++i){
+        s.update(120+10*i, true, false, true, no_item, true, no_item, 0, true, 18);
+        total+=s.scroll_delta;
+    }
+    assert(total==3); // 10 DIP above the dead zone, 3.5 rows per second.
+
+    // Main shortcut released while Space is held: wait for all releases,
+    // don't paste, don't type Space into the foreground app.
+    s.arm(0);
+    s.update(120, true, false, true, 3, true, no_item, 0, true, 100);
+    assert(s.update(140, false, false, true, 3, true, no_item, 0, true, 140) == Outcome::None);
+    assert(s.phase == Phase::Cancelling && !s.scrolling && s.candidate == no_item);
+    assert(s.update(160, false, true, true, 3, true, no_item, 0, true, 140) == Outcome::None);
+    assert(s.update(180, false, true, true, 3, true, no_item, 0, false, 140) == Outcome::Cancel);
+    // Both releases at once are a cancellation, never a selection.
+    s.arm(0);
+    s.update(120, true, false, true, 3, true, no_item, 0, true, 100);
+    assert(s.update(140, false, true, true, 3, true) == Outcome::Cancel);
+
+    // Wheel-style view changes clear the old candidate but do not reset
+    // the gesture. Only a painted destination page can be chosen.
+    s.arm(0);
+    s.update(120, true, false, true, 2, true);
+    s.invalidate_view();
+    assert(s.tracking() && s.candidate == no_item);
+    assert(s.update(136, true, false, true, 7, false) == Outcome::None);
+    assert(s.update(152, true, false, true, 7, true) == Outcome::None);
+    assert(s.update(168, false, true, true, 7, true) == Outcome::Commit);
+    assert(s.candidate == 7);
+    s.arm(0);
+    s.update(120, true, false, true, 2, true);
+    s.invalidate_view();
+    assert(s.update(136, false, true, true, 7, false) == Outcome::Cancel);
+    s.reset();
+    assert(!s.running() && !s.scrolling && s.scroll_delta == 0);
 }

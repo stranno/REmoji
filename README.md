@@ -31,7 +31,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.6-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.7-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -78,26 +78,50 @@ limit results to their own dictionary.
 
 ### Quick selection (optional)
 
-Enable **Selección rápida (mantener atajo)** in the settings menu. A short
-tap still opens the normal picker. Hold the shortcut for about 120 ms,
-move the pointer at least six device-independent pixels and aim the
-crosshair at an occupied cell. Release the shortcut to select that item.
-While holding the shortcut, rest the pointer over another tab for one
-second to switch to it. An underline marks the waiting tab. You can
-switch tabs repeatedly, move to an item and release to select, all
-without clicking. Passing over tabs briefly does not switch them.
-The selection is frozen on release; automatic paste waits until the
-shortcut key and all modifiers are up. The original pointer position is
-restored on deliberate completion or cancellation while REmoji is still
-foreground. The pointer is not locked.
+Enable **Selección rápida (mantener atajo)** in the settings menu.
 
-Release without moving, outside the grid or over an empty cell to cancel;
-Escape also cancels. Clicking, scrolling or using other keys returns to
-the conventional picker. Focus loss cancels without moving the pointer.
-This feature is off by default, works with registered hotkeys only and
-uses a temporary 16 ms timer while the gesture is pending or active. The
-timer stops on release, cancellation or dismissal; no global keyboard or
-mouse hook or idle polling is added.
+1. **Open normally:** tap your shortcut once.
+2. **Pick without clicking:** hold the shortcut, move the crosshair onto an
+   emoji, kaomoji or symbol, then release the shortcut.
+3. **Change sections:** keep holding the shortcut and rest the pointer on
+   another tab for one second. Move to an item when its section opens.
+4. **Scroll with the wheel:** keep holding the shortcut and turn the wheel.
+   Move to an item and release when you find it.
+5. **Scroll without the wheel:** keep holding the shortcut, then hold
+   **Space** too. Move the mouse up or down. The further you move from
+   where you pressed Space, the faster the list scrolls. Move back to
+   that point to stop. Release **Space first**, then aim at an item and
+   release the shortcut to select it. Think of it as a joystick.
+
+You can do all of this in one gesture. No clicks needed. The pointer goes
+back to where it started when you finish. If your shortcut already uses
+Space, use the wheel instead.
+
+To cancel, release over an empty cell or outside the grid, or press
+Escape. Releasing the main shortcut while Space is still held also
+cancels the pick. Clicking or typing other keys switches back to the
+normal picker. Focus loss cancels without moving the pointer.
+
+The feature is off by default. It does nothing in the background when
+the picker is hidden, and the normal tap-to-open mode still works.
+
+#### Selección rápida, explicado fácil
+
+Activa **Selección rápida (mantener atajo)** en el menú.
+
+- **Elegir:** mantén el atajo, mueve el ratón a un icono y suéltalo.
+- **Cambiar de pestaña:** sin soltar el atajo, pon el puntero sobre la
+  pestaña durante un segundo.
+- **Desplazar:** gira la rueda del ratón sin soltar el atajo.
+- **Desplazar sin rueda:** mantén también Espacio y mueve el ratón hacia
+  arriba o hacia abajo. Cuanto más lejos del punto donde pulsaste Espacio,
+  más rápido se mueve la lista. Vuelve a ese punto para pararla. Suelta
+  Espacio primero, busca el icono y suelta el atajo para pegarlo.
+- **Cancelar:** suelta el atajo fuera de una casilla o pulsa Escape. Si
+  sueltas el atajo mientras mantienes Espacio, también se cancela.
+
+Si Espacio ya forma parte del atajo, usa la rueda. Una pulsación corta
+del atajo sigue abriendo el menú de siempre.
 
 ## Clipboard and compatibility
 

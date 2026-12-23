@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.7
+
+- Allow mouse wheel scrolling during quick selection without ending the
+  gesture. Hold Space and move up or down for distance-controlled scroll
+  speed; release Space to resume picking. A Space-based hotkey retains
+  wheel scrolling only.
+- Suppress item selection and tab dwell while Space scrolls. Cancel safely
+  if the main shortcut is released first; reject unpainted views.
+- Reuse the gesture timer and compact renderer. Add scroll diagnostics,
+  regression tests and plain-language English and Spanish instructions.
+
 ## 1.0.6
 
 - Switch tabs during quick selection by dwelling over an inactive tab for

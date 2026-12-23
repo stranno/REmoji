@@ -155,9 +155,16 @@ an intentional view change without resetting the gesture or paste target.
 The existing timer measures dwell, and selection is disabled until the
 new page has painted. Highlight only on dwell-target changes, not each
 timer tick.
+Wheel and Space-driven scrolling also use intentional view changes.
+Space anchors a bounded, distance-proportional row velocity with a neutral
+zone; fractional rows accumulate using elapsed time capped at 100 ms.
+No new timer or per-tick animation is needed. Suppress tab dwell and
+selection while Space scrolls; if the shortcut is released during scroll,
+wait for all keys to be released and cancel. When Space is itself the
+registered shortcut key, only wheel scrolling is available.
 The pointer is never captured or confined by the gesture. Diagnostics
-count taps, activations, selections, cancellations, paste dispatches, tab switches and
-timer ticks/failures; `timer active=no` is expected when hidden.
+count taps, activations, selections, cancellations, paste dispatches, tab
+switches, Space sessions and actual scrolled rows, wheel rows and timer ticks/failures; `timer active=no` is expected when hidden.
 
 Before publishing, test on Windows 11:
 
@@ -179,7 +186,11 @@ Before publishing, test on Windows 11:
    each inactive tab for one second, cross tabs quickly without switching,
    leave and reenter a tab to restart the dwell, switch several tabs in
    one gesture, then release over an item on the newly painted page.
-   Release over a tab to cancel; verify no hidden timer remains.
+   Release over a tab to cancel. Scroll with the wheel during selection,
+   then pick from the new page. Hold Space, move down/up at different
+   distances, return to its anchor, release Space and select; test
+   releasing the shortcut first, simultaneous release, focus loss and
+   the Space-based shortcut case. Verify no hidden timer remains.
 7. Verify the release ZIP extracts, all notices are present, the SHA-256
    matches and the executable reports the expected version.
 
@@ -188,11 +199,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.6:
+manual smoke test pass. For 1.0.7:
 
 ```powershell
-git tag -a v1.0.6 -m "REmoji 1.0.6"
-git push origin v1.0.6
+git tag -a v1.0.7 -m "REmoji 1.0.7"
+git push origin v1.0.7
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.
