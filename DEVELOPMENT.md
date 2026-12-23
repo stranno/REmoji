@@ -138,6 +138,22 @@ Do not infer monitor presentation time, app-internal paste processing time
 or disk latency from these metrics. Hidden CPU samples can include the
 usage save after a selection.
 
+The optional quick-selection gesture uses a small platform-independent
+state machine in `native/quick_select.h`. Test it without a Windows SDK:
+
+```bash
+c++ -std=c++17 -Wall -Wextra -Werror native/tests/quick_select_test.cpp -o /tmp/remoji-quick-select-tests
+/tmp/remoji-quick-select-tests
+```
+
+The Windows adapter arms a 16 ms timer only for a registered shortcut
+opened with quick selection enabled. It also checks related key-up
+messages; the timer covers releases not delivered to the picker. It
+hit-tests the painted grid and cancels on view changes or focus loss.
+The pointer is never captured or confined by the gesture. Diagnostics
+count taps, activations, selections, cancellations, paste dispatches and
+timer ticks/failures; `timer active=no` is expected when hidden.
+
 Before publishing, test on Windows 11:
 
 1. Launch from a fresh settings directory or profile, check icon and tray.
@@ -149,7 +165,13 @@ Before publishing, test on Windows 11:
    on/off and explicit Exit.
 5. Check on a second monitor/different DPI if available, then reopen after
    five minutes hidden. Copy the report.
-6. Verify the release ZIP extracts, all notices are present, the SHA-256
+6. Enable quick selection. Check short-tap normal use, a held shortcut
+   followed by movement and release, releasing the main key or modifier
+   first, no movement, empty cells, outside, Escape, scrolling, typing,
+   focus loss, restart persistence and copy-only mode. Verify the pointer
+   returns on deliberate gesture completion, no paste occurs before all
+   modifiers are released, and the timer is inactive once hidden.
+7. Verify the release ZIP extracts, all notices are present, the SHA-256
    matches and the executable reports the expected version.
 
 ## Publishing a GitHub Release
@@ -157,11 +179,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.4:
+manual smoke test pass. For 1.0.5:
 
 ```powershell
-git tag -a v1.0.4 -m "REmoji 1.0.4"
-git push origin v1.0.4
+git tag -a v1.0.5 -m "REmoji 1.0.5"
+git push origin v1.0.5
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.

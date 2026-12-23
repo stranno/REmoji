@@ -15,6 +15,7 @@ or background service.
 - Ranked frequently used, recent and pinned items in the default tab.
 - Fast search with English names and selected Spanish keywords, keyboard
   navigation and scrollbars.
+- Optional hold-to-select shortcut with mouse movement and release.
 - Configurable global shortcut, cursor-centered placement, optional
   notification-area icon and opt-in start with Windows.
 
@@ -30,7 +31,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.4-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.5-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -53,6 +54,7 @@ and restart. Re-enable autostart if desired. Your settings are retained.
 | Tab / Shift+Tab | Next / previous tab |
 | Arrow keys / Page Up / Page Down | Navigate the grid |
 | Mouse wheel / scrollbar | Scroll |
+| Hold registered shortcut, move, release (optional) | Select without clicking |
 | Enter / click | Copy, hide and automatically paste if available |
 | Ctrl+Enter | Copy only and hide |
 | F2 | Pin / unpin |
@@ -73,6 +75,25 @@ The picker opens centered on the current pointer, constrained to that
 monitor's work area at its DPI. The USADOS tab blends frequent, recent and
 pinned items; searching from it spans all dictionaries. The other tabs
 limit results to their own dictionary.
+
+### Quick selection (optional)
+
+Enable **Selección rápida (mantener atajo)** in the settings menu. A short
+tap still opens the normal picker. Hold the shortcut for about 120 ms,
+move the pointer at least six device-independent pixels and aim the
+crosshair at an occupied cell. Release the shortcut to select that item.
+The selection is frozen on release; automatic paste waits until the
+shortcut key and all modifiers are up. The original pointer position is
+restored on deliberate completion or cancellation while REmoji is still
+foreground. The pointer is not locked.
+
+Release without moving, outside the grid or over an empty cell to cancel;
+Escape also cancels. Clicking, scrolling or using other keys returns to
+the conventional picker. Focus loss cancels without moving the pointer.
+This feature is off by default, works with registered hotkeys only and
+uses a temporary 16 ms timer while the gesture is pending or active. The
+timer stops on release, cancellation or dismissal; no global keyboard or
+mouse hook or idle polling is added.
 
 ## Clipboard and compatibility
 

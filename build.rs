@@ -21,6 +21,7 @@ fn validate_pages(pages: &[u8], count: usize) {
 
 fn main() {
     println!("cargo:rerun-if-changed=native/picker.cpp");
+    println!("cargo:rerun-if-changed=native/quick_select.h");
     println!("cargo:rerun-if-changed=assets/PxPlus_IBM_VGA8.ttf");
     println!("cargo:rerun-if-changed=remoji.rc");
     println!("cargo:rerun-if-changed=assets/remoji.ico");

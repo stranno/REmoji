@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.5
+
+- Add optional hold-to-select mode, disabled by default. Tap the shortcut
+  for the normal picker, or hold it, move the crosshair to an entry and
+  release to select without clicking. Restore the pointer on deliberate
+  completion and leave the conventional selection/clipboard behavior intact.
+- Require intentional movement, a valid painted cell, and release of the
+  shortcut key and modifiers before dispatch. Cancel on focus loss,
+  empty/outside cells, Escape or an unexpected view change.
+- Use a temporary gesture-only timer, with no global hooks or idle polling.
+  Persist the optional preference and add diagnostic counters and portable
+  state-machine tests. The compact atlas and renderer are unchanged.
+
 ## 1.0.4
 
 - Adopt the validated compact atlas as the default and sole embedded color

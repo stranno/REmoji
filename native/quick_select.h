@@ -1,0 +1,61 @@
+#pragma once
+
+#include <cstdint>
+
+namespace quick_select {
+constexpr std::uint32_t no_item = UINT32_MAX;
+constexpr double hold_ms = 120.0;
+constexpr double release_timeout_ms = 1000.0;
+constexpr float dead_zone_dip = 6.f;
+
+enum class Phase { Off, Pending, Tracking, Releasing };
+enum class Outcome { None, Tap, Cancel, Commit, Timeout };
+
+// No OS dependencies. The caller supplies only the configured shortcut's
+// state and a hit-tested item in the visible picker. The item is frozen on
+// the first observed chord release; no clipboard or input action lives here.
+struct State {
+    Phase phase = Phase::Off;
+    double started = 0, release_started = 0;
+    bool moved = false;
+    std::uint32_t candidate = no_item;
+
+    void arm(double now) {
+        *this = {};
+        phase = Phase::Pending;
+        started = now;
+    }
+    void reset() { *this = {}; }
+    bool running() const { return phase != Phase::Off; }
+    bool tracking() const { return phase == Phase::Tracking || phase == Phase::Releasing; }
+
+    Outcome update(double now, bool chord_down, bool keys_up, bool moved_now,
+                   std::uint32_t hovered, bool page_ready) {
+        if (!running()) return Outcome::None;
+        if (phase == Phase::Pending) {
+            // If release is already observed before activation, it is a
+            // normal tap, even if a slow first paint delayed this update.
+            if (!chord_down) return Outcome::Tap;
+            if (now - started < hold_ms) return Outcome::None;
+            phase = Phase::Tracking;
+        }
+        if (phase == Phase::Tracking) {
+            moved = moved || moved_now;
+            // Do not select an unpainted or initially stationary cell.
+            candidate = moved && page_ready ? hovered : no_item;
+            if (chord_down) return Outcome::None;
+            if (candidate == no_item) return Outcome::Cancel;
+            phase = Phase::Releasing;
+            release_started = now;
+        }
+        if (phase == Phase::Releasing) {
+            // A re-pressed chord or a stuck modifier is a cancellation, not
+            // a reason to synthesize key releases or paste into another app.
+            if (chord_down) return Outcome::Cancel;
+            if (now - release_started >= release_timeout_ms) return Outcome::Timeout;
+            if (keys_up) return Outcome::Commit;
+        }
+        return Outcome::None;
+    }
+};
+}

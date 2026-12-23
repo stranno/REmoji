@@ -22,8 +22,10 @@
 #include <vector>
 #include <new>
 #include <cstddef>
+#include "quick_select.h"
 
-struct Settings { uint32_t tray, autostart, modifiers, key, paste; };
+struct Settings { uint32_t tray, autostart, modifiers, key, paste, quick_select; };
+static_assert(sizeof(Settings)==6*sizeof(uint32_t));
 extern "C" {
     void remoji_init();
     const uint8_t* remoji_font_data(uint32_t*);
@@ -57,6 +59,8 @@ static_assert(BLOCK_SLOTS%BLOCK_COLS==0);
 constexpr float EMOJI_DIP=32.f;
 constexpr int HK_CUSTOM=1, HK_WIN_DOT=2, HK_EMOJI_KEY=3;
 constexpr UINT MOD_MASK=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
+constexpr UINT_PTR QUICK_TIMER=0x5245;
+constexpr UINT QUICK_INTERVAL_MS=16;
 constexpr float WIDTH=524, HEIGHT=407, GRID_TOP=88, GRID_BOTTOM=341;
 constexpr float TAB_TOP=55, TAB_BOTTOM=85;
 constexpr float GRID_LEFT=10, GRID_RIGHT=WIDTH-32;
@@ -77,6 +81,11 @@ UINT result_count=0, edit_dpi=0;
 bool scroll_dragging=false;
 float scroll_grab=0;
 int wheel_remainder=0;
+quick_select::State quick;
+POINT quick_origin{};
+UINT quick_key=0,quick_mods=0;
+UINT64 quick_armed=0,quick_taps=0,quick_activated=0,quick_picks=0,quick_pastes=0;
+UINT64 quick_cancelled=0,quick_timeouts=0,quick_ticks=0,quick_timer_failures=0;
 UINT64 view_revision=0;
 struct PageCell { wchar_t value[256]{}; UINT kind=0, id=UINT(-1); bool pinned=false; };
 std::array<PageCell,40> page_cells{};
@@ -462,7 +471,48 @@ void ensure_visible(){
     offset=std::min(offset,max_offset);
 }
 void redraw(){if(shown)InvalidateRect(window,nullptr,FALSE);}
+UINT grid_item(float x,float y){
+    if(x<GRID_LEFT||x>=GRID_RIGHT||y<GRID_TOP||y>=GRID_BOTTOM)return quick_select::no_item;
+    const UINT col=UINT((x-GRID_LEFT)/cell_w()),row=UINT((y-GRID_TOP)/cell_h());
+    if(col>=columns()||row>=rows())return quick_select::no_item;
+    const UINT n=row*columns()+col;
+    return n<page_size()&&offset+n<result_count?offset+n:quick_select::no_item;
+}
+bool pointer_over_picker(POINT p){
+    const HWND under=WindowFromPoint(p);
+    return under==window||(under&&IsChild(window,under));
+}
+bool physical_key_down(UINT vk){return (GetAsyncKeyState(int(vk))&0x8000)!=0;}
+UINT physical_modifiers(){
+    return (physical_key_down(VK_CONTROL)?MOD_CONTROL:0)|
+        (physical_key_down(VK_SHIFT)?MOD_SHIFT:0)|
+        (physical_key_down(VK_MENU)?MOD_ALT:0)|
+        ((physical_key_down(VK_LWIN)||physical_key_down(VK_RWIN))?MOD_WIN:0);
+}
+bool quick_related_key(WPARAM vk){
+    return vk==quick_key||vk==VK_CONTROL||vk==VK_LCONTROL||vk==VK_RCONTROL||
+        vk==VK_SHIFT||vk==VK_LSHIFT||vk==VK_RSHIFT||
+        vk==VK_MENU||vk==VK_LMENU||vk==VK_RMENU||vk==VK_LWIN||vk==VK_RWIN;
+}
+void stop_quick(bool restore_pointer=false,bool cancelled=true){
+    if(!quick.running())return;
+    const bool tracked=quick.tracking();
+    if(tracked&&cancelled)++quick_cancelled;
+    KillTimer(window,QUICK_TIMER);
+    quick.reset();
+    quick_key=quick_mods=0;
+    if(tracked){
+        // No cursor lock, global hook, capture or ShowCursor balance. Only
+        // restore the origin on a deliberate completion/cancellation while
+        // the picker is still foreground. Never warp on focus loss or click.
+        if(restore_pointer&&shown&&GetForegroundWindow()==window)SetCursorPos(quick_origin.x,quick_origin.y);
+        POINT p{};
+        if(GetCursorPos(&p)&&pointer_over_picker(p))SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+        redraw();
+    }
+}
 void view_changed(){
+    stop_quick(false);
     if(view_ready_tick)++abandoned_views;
     view_ready_tick=tick();
 }
@@ -576,7 +626,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.4",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.5",title_font,12,2,290,25,0x9fe0c0);
     text(L"[ MENU ]",regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(L"Pulsa un atajo con modificadores (ESC cancela)",small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     constexpr const wchar_t* tabs[]={L"USADOS",L"EMOJI",L"KAOMOJI",L"SÍMBOLOS",L"EXTRA"};
@@ -589,9 +639,10 @@ void paint(){
     if(!capture){
         if(!result_count)text(L"No hay resultados.",regular,18,GRID_TOP+10,WIDTH-36,30,0x8c939a);
         const UINT cols=columns();
+        const UINT highlighted=quick.tracking()?quick.candidate:selected;
         for(UINT n=0;n<page_count;n++){
             UINT i=offset+n;float x=GRID_LEFT+(n%cols)*cell_w(), y=GRID_TOP+(n/cols)*cell_h();
-            if(i==selected){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
+            if(i==highlighted){rect(x+1,y+1,cell_w()-2,cell_h()-2,0x24493d);line(x+1,y+cell_h()-2,x+cell_w()-1,y+cell_h()-2,0x9fe0c0);}
             const auto& cell=page_cells[n];
             const UINT source=cell.kind==1&&use_atlas()&&has_atlas_tile(cell.id)?atlas_source(cell.id):0;
             if(source){
@@ -609,12 +660,19 @@ void paint(){
     }
     line(10,GRID_BOTTOM,WIDTH-10,GRID_BOTTOM,0x456259);
     wchar_t description[256]{}, count[64]{};
-    if(result_count)remoji_item(selected,1,description,256);
-    swprintf_s(count,L"%u / %u",result_count?selected+1:0,result_count);
+    const UINT described=quick.tracking()?quick.candidate:selected;
+    if(described<result_count)remoji_item(described,1,description,256);
+    swprintf_s(count,L"%u / %u",described<result_count?described+1:0,result_count);
     text(description,small_font,12,GRID_BOTTOM+3,WIDTH-110,20,0xaed0bc);
     text(count,small_font,WIDTH-93,GRID_BOTTOM+3,83,20,0xaed0bc);
-    text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
-    text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+    if(quick.tracking()){
+        text(quick.phase==quick_select::Phase::Releasing?L"SUELTA las teclas restantes":
+            L"Mueve el puntero y SUELTA el atajo para elegir",small_font,12,366,WIDTH-24,18,0x9fe0c0);
+        text(L"ESC cancelar  Fuera de una casilla: cancelar",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+    }else{
+        text(L"ENTER pegar  CTRL+ENTER copiar  TAB sección  F2 fijar",small_font,12,366,WIDTH-24,18,0xa0a8ad);
+        text(L"ESC ocultar  F10 menú",small_font,12,384,WIDTH-24,18,0xa0a8ad);
+    }
     const UINT64 enddraw_start=tick();
     HRESULT hr=rt->EndDraw();const UINT64 enddraw_end=tick();EndPaint(window,&p);
     if(hr==D2DERR_RECREATE_TARGET){discard_target();redraw();return;}
@@ -650,6 +708,7 @@ bool set_clipboard(const wchar_t* s){
     return ok;
 }
 void hide_picker(bool restore){
+    stop_quick(restore);
     if(!shown)return;
     shown=false;capture=false;stop_scroll_drag();
     if(view_ready_tick)++abandoned_views;view_ready_tick=open_ready_tick=0;ShowWindow(window,SW_HIDE);
@@ -679,6 +738,48 @@ void select_item(bool copy_only){
     }
     insert_latency.add(ms(tick()-start));
     if(!remoji_record(selected,false))++saves_failed;
+}
+void advance_quick(){
+    if(!quick.running())return;
+    if(!shown||GetForegroundWindow()!=window){stop_quick(false);return;}
+    POINT p{};
+    if(!GetCursorPos(&p)){stop_quick(false);return;}
+    POINT client=p;
+    if(!ScreenToClient(window,&client)){stop_quick(false);return;}
+    const float dx=float(p.x-quick_origin.x)/scale(),dy=float(p.y-quick_origin.y)/scale();
+    const bool moved=dx*dx+dy*dy>=quick_select::dead_zone_dip*quick_select::dead_zone_dip;
+    const UINT hovered=pointer_over_picker(p)?grid_item(client.x/scale(),client.y/scale()):quick_select::no_item;
+    const UINT mods=physical_modifiers();
+    const bool key_down=physical_key_down(quick_key);
+    const auto previous_phase=quick.phase;
+    const UINT previous_candidate=quick.candidate;
+    const auto outcome=quick.update(ms(tick()-init_tick),key_down&&(mods&quick_mods)==quick_mods,
+        !key_down&&!mods,moved,hovered,!first_draw_tick&&!view_ready_tick);
+    if(previous_phase==quick_select::Phase::Pending&&quick.tracking()){
+        ++quick_activated;
+        if(pointer_over_picker(p))SetCursor(LoadCursorW(nullptr,IDC_CROSS));
+    }
+    switch(outcome){
+    case quick_select::Outcome::Tap:
+        ++quick_taps;stop_quick(false,false);return;
+    case quick_select::Outcome::Timeout:
+        ++quick_timeouts;
+        [[fallthrough]];
+    case quick_select::Outcome::Cancel:
+        hide_picker(true);return;
+    case quick_select::Outcome::Commit:{
+        const UINT choice=quick.candidate;
+        stop_quick(true,false);
+        if(choice>=result_count){++quick_cancelled;hide_picker(true);return;}
+        selected=choice;
+        const UINT64 before=inserts,before_paste=pastes;
+        select_item(false);
+        if(inserts!=before)++quick_picks;else ++quick_cancelled;
+        if(pastes!=before_paste)++quick_pastes;
+        return;}
+    case quick_select::Outcome::None:break;
+    }
+    if(previous_phase!=quick.phase||previous_candidate!=quick.candidate)redraw();
 }
 void place(){
     // The cursor is the anchor even if the original app exposes a text caret.
@@ -710,6 +811,23 @@ void show_picker(bool from_hotkey=false){
     place();shown=true;++opens;query();ShowWindow(window,SW_SHOWNORMAL);
     SetForegroundWindow(window);SetFocus(edit);InvalidateRect(window,nullptr,FALSE);
     UpdateWindow(window);
+}
+void open_from_hotkey(LPARAM lp){
+    if(shown||!settings.quick_select){show_picker(true);return;}
+    POINT origin{};const bool valid_origin=GetCursorPos(&origin)!=FALSE;
+    const double started=ms(tick()-init_tick);
+    const UINT key=HIWORD(lp),mods=LOWORD(lp)&MOD_MASK;
+    show_picker(true);
+    // A short tap may already have ended during the synchronous first paint.
+    // In that case do not start a timer or enter gesture mode.
+    if(!shown||!valid_origin||!key||!mods||GetForegroundWindow()!=window)return;
+    if(!physical_key_down(key)||(physical_modifiers()&mods)!=mods){++quick_taps;return;}
+    quick_origin=origin;quick_key=key;quick_mods=mods;
+    quick.arm(started);
+    if(!SetTimer(window,QUICK_TIMER,QUICK_INTERVAL_MS,nullptr)){
+        quick.reset();quick_key=quick_mods=0;++quick_timer_failures;return;
+    }
+    ++quick_armed;
 }
 NOTIFYICONDATAW nid(){
     NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=window;n.uID=1;
@@ -768,7 +886,7 @@ std::wstring hotkey_label(){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.4 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.5 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";
@@ -845,15 +963,21 @@ std::wstring stats(){
     idle_gap.report(out,L"Hidden intervals");
     out<<L"Hotkey: "<<hotkey_label()<<L" | Win+.: "<<(dot_registered?L"registered":L"reserved/unavailable")
        <<L" | Emoji key: "<<(emoji_registered?L"registered":L"reserved/unavailable")<<L"\r\n";
+    out<<L"Quick select: "<<(settings.quick_select?L"on":L"off")<<L" | armed="<<quick_armed
+       <<L" | taps="<<quick_taps<<L" | gestures="<<quick_activated<<L" | picks="<<quick_picks
+       <<L" | pasted="<<quick_pastes<<L" | cancelled="<<quick_cancelled<<L" | timeouts="<<quick_timeouts
+       <<L" | timer ticks="<<quick_ticks<<L" | timer failures="<<quick_timer_failures
+       <<L" | timer active="<<(quick.running()?L"yes":L"no")<<L"\r\n";
     out<<L"Tray: "<<(tray_added?L"on":L"off")<<L" | persistent settings: "<<(settings.autostart?L"autostart":L"manual")<<L"\r\n";
     return out.str();
 }
-enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT};
+enum MenuId {MENU_OPEN=100,MENU_STATS,MENU_TRAY,MENU_START,MENU_HOTKEY,MENU_PASTE,MENU_SETTING_FILE,MENU_QUIT,MENU_PIN,MENU_ATLAS,MENU_MONO,MENU_DIRECT,MENU_QUICK};
 void change_mode(EmojiMode mode){
     ++mode_changes;release_atlas();emoji_mode=mode;atlas_failed=false;
     view_changed();redraw();
 }
 void menu(POINT p){
+    stop_quick(false);
     HMENU m=CreatePopupMenu();if(!m)return;
     AppendMenuW(m,MF_STRING,MENU_OPEN,shown?L"Ocultar":L"Abrir REmoji");
     AppendMenuW(m,MF_STRING,MENU_STATS,L"Copiar estadísticas de rendimiento");
@@ -864,6 +988,7 @@ void menu(POINT p){
     if(!emoji_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Tecla Emoji: reservada o en uso por Windows");
     if(!dot_registered)AppendMenuW(m,MF_STRING|MF_GRAYED,0,L"Win + . : reservado o en uso por Windows");
     AppendMenuW(m,MF_STRING|(settings.paste?MF_CHECKED:0),MENU_PASTE,L"Pegar automáticamente al seleccionar");
+    AppendMenuW(m,MF_STRING|(settings.quick_select?MF_CHECKED:0),MENU_QUICK,L"Selección rápida (mantener atajo)");
     AppendMenuW(m,MF_STRING|(settings.autostart?MF_CHECKED:0),MENU_START,L"Iniciar con Windows");
     AppendMenuW(m,MF_STRING|(tray_added?MF_CHECKED:0),MENU_TRAY,L"Mostrar icono de bandeja");
     AppendMenuW(m,MF_STRING,MENU_SETTING_FILE,L"Abrir carpeta de configuración");
@@ -899,6 +1024,7 @@ void menu(POINT p){
         if(!shown)show_picker();
         capture=true;SetFocus(edit);redraw();break;
     case MENU_PASTE:settings.paste=!settings.paste;save_settings();break;
+    case MENU_QUICK:settings.quick_select=!settings.quick_select;save_settings();break;
     case MENU_SETTING_FILE:{
         wchar_t path[32768]{};remoji_settings_path(path,32768);
         std::wstring dir(path);auto slash=dir.find_last_of(L"\\/");
@@ -914,6 +1040,17 @@ void menu(POINT p){
 void pin_current(){if(result_count){if(!remoji_record(selected,true))++saves_failed;query();}}
 bool keyboard(WPARAM vk,bool system){
     if(!shown)return false;
+    if(quick.running()){
+        if(vk==VK_ESCAPE){hide_picker(true);return true;}
+        if(quick_related_key(vk)){
+            // Do not type a repeated shortcut key into the focused edit box.
+            // If a pending tap has already ended, restore normal typing.
+            if(quick.phase==quick_select::Phase::Pending&&
+                (!physical_key_down(quick_key)||(physical_modifiers()&quick_mods)!=quick_mods)){
+                ++quick_taps;stop_quick(false,false);
+            }else return true;
+        }else stop_quick(false);
+    }
     bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0, shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
     if(capture){
         if(vk==VK_ESCAPE){capture=false;redraw();return true;}
@@ -946,31 +1083,38 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_SIZE:if(rt){RECT r{};GetClientRect(h,&r);if(FAILED(rt->Resize(D2D1::SizeU(std::max<LONG>(1,r.right),std::max<LONG>(1,r.bottom)))))discard_target();}return 0;
     case WM_DPICHANGED:{
-        view_changed();dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
+        stop_quick(false);view_changed();dpi=HIWORD(wp);auto* r=reinterpret_cast<RECT*>(lp);
         SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOACTIVATE|SWP_NOZORDER);
         if(rt)rt->SetDpi(float(dpi),float(dpi));layout_edit();redraw();return 0;}
     case WM_CTLCOLOREDIT:{
         HDC dc=reinterpret_cast<HDC>(wp);SetTextColor(dc,RGB(227,240,230));SetBkColor(dc,RGB(27,34,37));
         return reinterpret_cast<LRESULT>(edit_brush);}
     case WM_COMMAND:if(reinterpret_cast<HWND>(lp)==edit&&HIWORD(wp)==EN_CHANGE&&!changing&&shown&&!capture)query();return 0;
-    case WM_HOTKEY:show_picker(true);return 0;
+    case WM_HOTKEY:open_from_hotkey(lp);return 0;
+    case WM_TIMER:
+        if(wp==QUICK_TIMER){if(quick.running()){++quick_ticks;advance_quick();}return 0;}break;
+    case WM_SETCURSOR:
+        if(shown&&quick.tracking()&&LOWORD(lp)==HTCLIENT){SetCursor(LoadCursorW(nullptr,IDC_CROSS));return TRUE;}
+        break;
     case WM_REOPEN:
+        stop_quick(false);
         if(!shown)show_picker(false);
         else{SetForegroundWindow(window);SetFocus(edit);}
         return 0;
-    case WM_ACTIVATE:if(LOWORD(wp)==WA_INACTIVE&&shown&&!menu_active&&!capture)hide_picker(false);return 0;
+    case WM_ACTIVATE:
+        if(LOWORD(wp)==WA_INACTIVE){stop_quick(false);if(shown&&!menu_active&&!capture)hide_picker(false);}
+        return 0;
     case WM_LBUTTONDOWN:{
+        stop_quick(false);
         float x=GET_X_LPARAM(lp)/scale(),y=GET_Y_LPARAM(lp)/scale();
         if(y<29&&x>WIDTH-100){POINT p{};GetCursorPos(&p);menu(p);return 0;}
         if(y>=TAB_TOP&&y<TAB_BOTTOM&&x>=10&&x<WIDTH-10){set_tab(UINT((x-10)/((WIDTH-20)/5)));SetFocus(edit);return 0;}
         if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=SCROLL_X&&x<SCROLL_X+SCROLL_WIDTH){
             SetFocus(edit);scroll_press(y);return 0;}
         if(!capture&&y>=GRID_TOP&&y<GRID_BOTTOM&&x>=GRID_LEFT&&x<GRID_RIGHT){
-            UINT n=UINT((y-GRID_TOP)/cell_h())*columns()+UINT((x-GRID_LEFT)/cell_w());
-            if(offset+n<result_count&&n<page_size()){
-                selected=offset+n;
-                select_item(false);
-            }return 0;}
+            const UINT choice=grid_item(x,y);
+            if(choice!=quick_select::no_item){selected=choice;select_item(false);}
+            return 0;}
         SetFocus(edit);return 0;}
     case WM_MOUSEMOVE:
         if(scroll_dragging){scroll_drag_to(GET_Y_LPARAM(lp)/scale());return 0;}break;
@@ -979,8 +1123,9 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED:
         if(scroll_dragging){scroll_dragging=false;redraw();}return 0;
     case WM_CANCELMODE:
-        stop_scroll_drag();return 0;
+        stop_quick(false);stop_scroll_drag();return 0;
     case WM_MOUSEWHEEL:{
+        stop_quick(false);
         if(!capture){
             wheel_remainder+=GET_WHEEL_DELTA_WPARAM(wp);
             int notches=wheel_remainder/WHEEL_DELTA;
@@ -993,7 +1138,7 @@ LRESULT CALLBACK wndproc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         else if(lp==WM_RBUTTONUP){POINT p{};GetCursorPos(&p);menu(p);}return 0;
     case WM_CLOSE:hide_picker(true);return 0;
     case WM_DESTROY:
-        set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
+        stop_quick(false);set_tray(false);UnregisterHotKey(h,HK_CUSTOM);UnregisterHotKey(h,HK_WIN_DOT);UnregisterHotKey(h,HK_EMOJI_KEY);
         PostQuitMessage(0);return 0;
     default:break;
     }
@@ -1058,11 +1203,23 @@ extern "C" int remoji_native_run(){
     MSG message{};
     BOOL result;
     while((result=GetMessageW(&message,nullptr,0,0))>0){
-        if(shown&&(message.hwnd==window||message.hwnd==edit)&&
-          (message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;
+        if(shown&&(message.hwnd==window||message.hwnd==edit)){
+            if(quick.running()){
+                if((message.message==WM_KEYUP||message.message==WM_SYSKEYUP)&&quick_related_key(message.wParam)){
+                    advance_quick();continue;
+                }
+                // Clicking or scrolling explicitly switches back to the
+                // conventional picker, including clicks on the child edit.
+                if(message.message==WM_LBUTTONDOWN||message.message==WM_RBUTTONDOWN||
+                    message.message==WM_MBUTTONDOWN||message.message==WM_XBUTTONDOWN||
+                    message.message==WM_MOUSEWHEEL||message.message==WM_MOUSEHWHEEL)stop_quick(false);
+            }
+            if((message.message==WM_KEYDOWN||message.message==WM_SYSKEYDOWN)&&
+              keyboard(message.wParam,message.message==WM_SYSKEYDOWN))continue;
+        }
         TranslateMessage(&message);DispatchMessageW(&message);
     }
-    discard_target();release(wic_factory);release(small_font);release(regular);release(emoji_font);
+    stop_quick(false);discard_target();release(wic_factory);release(small_font);release(regular);release(emoji_font);
     release(kao_font);release(symbol_font);release(title_font);
     release(ui_collection);
     if(font_loader&&dw5)dw5->UnregisterFontFileLoader(font_loader);
