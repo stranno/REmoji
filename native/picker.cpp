@@ -645,7 +645,7 @@ void paint(){
     }
     const UINT64 command_start=tick();
     rt->BeginDraw();rt->Clear(color(0x111418));
-    text(L"REMOJI / 1.0.9",title_font,12,2,290,25,0x9fe0c0);
+    text(L"REMOJI / 1.0.10",title_font,12,2,290,25,0x9fe0c0);
     text(tr(ui_text::menu_title),regular,WIDTH-97,2,89,25,0x9fe0c0);
     if(capture)text(tr(ui_text::capture_hotkey),small_font,12,GRID_TOP,WIDTH-24,36,0xdcdcaa);
     const wchar_t* tabs[]={tr(ui_text::used),tr(ui_text::emoji),tr(ui_text::kaomoji),tr(ui_text::symbols),tr(ui_text::extra)};
@@ -965,7 +965,7 @@ std::wstring hotkey_label(bool localized=false){
 }
 std::wstring stats(){
     std::wostringstream out;out<<std::fixed<<std::setprecision(3);
-    out<<L"REmoji 1.0.9 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
+    out<<L"REmoji 1.0.10 | Win32 / Direct2D / DirectWrite | Unicode Emoji 15.1\r\n";
     wchar_t cpu[512]{};GetEnvironmentVariableW(L"PROCESSOR_IDENTIFIER",cpu,512);
     SYSTEM_INFO si{};GetNativeSystemInfo(&si);
     out<<L"CPU: "<<cpu<<L" | logical processors: "<<si.dwNumberOfProcessors<<L"\r\n";

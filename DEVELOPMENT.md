@@ -148,7 +148,11 @@ c++ -std=c++17 -Wall -Wextra -Werror native/tests/quick_select_test.cpp -o /tmp/
 
 The Windows adapter arms a 16 ms timer only for a registered shortcut
 opened with quick selection enabled. It also checks related key-up
-messages; the timer covers releases not delivered to the picker. It
+messages; the timer covers releases not delivered to the picker. A
+stationary tap gets a 250 ms window, while intentional movement (including
+wheel-driven view changes) retains the 120 ms activation threshold. Space
+can activate scrolling immediately. A release observed before activation
+still opens the normal picker. No extra timer is required. The adapter
 hit-tests the painted grid and tabs, and cancels on unexpected view
 changes or focus loss. A one-second dwell over an inactive tab requests
 an intentional view change without resetting the gesture or paste target.
@@ -194,7 +198,8 @@ Before publishing, test on Windows 11:
    on/off and explicit Exit.
 5. Check on a second monitor/different DPI if available, then reopen after
    five minutes hidden. Copy the report.
-6. Enable quick selection. Check short-tap normal use, a held shortcut
+6. Enable quick selection. Check relaxed stationary taps (120–250 ms),
+   deliberate motion with the original 120 ms threshold, a held shortcut
    followed by movement and release, releasing the main key or modifier
    first, no movement, empty cells, outside, Escape, scrolling, typing,
    focus loss, restart persistence and copy-only mode. Verify the pointer
@@ -220,11 +225,11 @@ Before publishing, test on Windows 11:
 For a release, update Cargo.toml, both native version strings, README
 version-specific examples and CHANGELOG.md. Commit and push, then create
 and push an annotated tag matching the version after the branch build and
-manual smoke test pass. For 1.0.9:
+manual smoke test pass. For 1.0.10:
 
 ```powershell
-git tag -a v1.0.9 -m "REmoji 1.0.9"
-git push origin v1.0.9
+git tag -a v1.0.10 -m "REmoji 1.0.10"
+git push origin v1.0.10
 ```
 
 The normal `REmoji-windows-x64` Actions artifact remains available.

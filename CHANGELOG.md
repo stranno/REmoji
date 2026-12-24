@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.10
+
+- Extend the stationary shortcut tap window to 250 ms for more relaxed
+  normal openings. Retain the 120 ms quick-selection threshold when
+  intentional pointer movement or wheel scrolling is detected.
+- Keep immediate Space scrolling, tab dwell, paste behavior and the
+  existing gesture timer unchanged. Add regression tests and update
+  the English and Spanish quick-selection instructions.
+
 ## 1.0.9
 
 - Localize the picker, tray menu, shortcut prompts, search cue, gesture

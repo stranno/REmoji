@@ -18,11 +18,53 @@ int main() {
     s.arm(0);
     assert(s.update(150, false, true, true, 4, true) == Outcome::Tap);
 
-    // Holding over a cell without an intentional move never selects it.
+    // A relaxed stationary tap remains a normal opening.
     s.arm(0);
     assert(s.update(120, true, false, false, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending && s.candidate == no_item);
+    assert(s.update(249, true, false, false, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending);
+    assert(s.update(249.5, false, true, false, 4, true) == Outcome::Tap);
+
+    // Holding over a cell without an intentional move never selects it.
+    s.arm(0);
+    assert(s.update(249, true, false, false, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending);
+    assert(s.update(250, true, false, false, 4, true) == Outcome::None);
     assert(s.tracking() && s.candidate == no_item);
-    assert(s.update(160, false, true, false, 4, true) == Outcome::Cancel);
+    assert(s.update(260, false, true, false, 4, true) == Outcome::Cancel);
+
+    // Motion retains the old 120 ms threshold, even if it began early.
+    s.arm(0);
+    assert(s.update(80, true, false, true, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending && s.moved);
+    assert(s.update(119, true, false, false, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending);
+    assert(s.update(120, true, false, false, 4, true) == Outcome::None);
+    assert(s.tracking() && s.candidate == 4);
+    assert(s.update(140, false, true, true, 5, true) == Outcome::Commit);
+
+    // Movement after 120 ms but before 250 ms activates immediately.
+    s.arm(0);
+    assert(s.update(180, true, false, false, 4, true) == Outcome::None);
+    assert(s.phase == Phase::Pending);
+    assert(s.update(196, true, false, true, 5, true) == Outcome::None);
+    assert(s.tracking() && s.candidate == 5);
+    assert(s.update(212, false, true, true, 5, true) == Outcome::Commit);
+
+    // A wheel-driven view change also counts as intent (set by the adapter).
+    s.arm(0);
+    s.moved = true;
+    assert(s.update(120, true, false, false, 4, false) == Outcome::None);
+    assert(s.tracking() && s.candidate == no_item);
+    assert(s.update(136, true, false, false, 5, true) == Outcome::None);
+    assert(s.update(152, false, true, false, 5, true) == Outcome::Commit);
+
+    // Space still starts scrolling immediately, even without motion.
+    s.arm(0);
+    assert(s.update(40, true, false, false, 4, true, no_item, 0, true, 200, {0,400}) == Outcome::None);
+    assert(s.tracking() && s.scrolling && s.candidate == no_item);
+    assert(s.update(60, false, true, false, 4, true) == Outcome::Cancel);
 
     // Moving with the shortcut held and releasing all keys commits once.
     s.arm(0);

@@ -32,7 +32,7 @@ with the downloaded file (PowerShell 5.1 or later; substitute the actual
 ZIP filename):
 
 ```powershell
-Get-FileHash .\REmoji-v1.0.9-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\REmoji-v1.0.10-windows-x64.zip -Algorithm SHA256
 ```
 
 Compare the hash against the accompanying `.zip.sha256` file. This checks
@@ -89,9 +89,11 @@ and remembered across restarts. Searching works the same in both languages.
 Enable **Quick selection (hold shortcut)** (Selección rápida (mantener
 atajo)) in the settings menu.
 
-1. **Open normally:** tap your shortcut once.
+1. **Open normally:** tap your shortcut once, without moving the mouse
+   (up to about 250 ms).
 2. **Pick without clicking:** hold the shortcut, move the crosshair onto an
-   emoji, kaomoji or symbol, then release the shortcut.
+   emoji, kaomoji or symbol, then release the shortcut. Moving the mouse
+   keeps quick selection fast (about 120 ms from pressing the shortcut).
 3. **Change sections:** keep holding the shortcut and rest the pointer on
    another tab for one second. Move to an item when its section opens.
 4. **Scroll with the wheel:** keep holding the shortcut and turn the wheel.
@@ -119,7 +121,11 @@ the picker is hidden, and the normal tap-to-open mode still works.
 
 Activa **Selección rápida (mantener atajo)** en el menú.
 
+- **Abrir normalmente:** pulsa y suelta el atajo sin mover el ratón
+  (hasta unos 250 ms).
 - **Elegir:** mantén el atajo, mueve el ratón a un icono y suéltalo.
+  Si mueves el ratón, la selección rápida se activa a partir de unos
+  120 ms desde que pulsaste el atajo.
 - **Cambiar de pestaña:** sin soltar el atajo, pon el puntero sobre la
   pestaña durante un segundo.
 - **Desplazar:** gira la rueda del ratón sin soltar el atajo.

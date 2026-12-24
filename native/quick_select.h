@@ -6,7 +6,8 @@
 
 namespace quick_select {
 constexpr std::uint32_t no_item = UINT32_MAX;
-constexpr double hold_ms = 120.0;
+constexpr double motion_hold_ms = 120.0;
+constexpr double stationary_hold_ms = 250.0;
 constexpr double tab_dwell_ms = 1000.0;
 constexpr double release_timeout_ms = 1000.0;
 constexpr float dead_zone_dip = 6.f;
@@ -77,7 +78,11 @@ struct State {
             // If release is already observed before activation, it is a
             // normal tap, even if a slow first paint delayed this update.
             if (!chord_down) return Outcome::Tap;
-            if (now - started < hold_ms && !scroll_down) return Outcome::None;
+            // Allow a relaxed tap without slowing a deliberate gesture.
+            // Remember movement even before the hold threshold is reached.
+            moved = moved || moved_now;
+            const double threshold = moved ? motion_hold_ms : stationary_hold_ms;
+            if (now - started < threshold && !scroll_down) return Outcome::None;
             phase = Phase::Tracking;
         }
         if (phase == Phase::Tracking) {
